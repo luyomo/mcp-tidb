@@ -5,7 +5,7 @@ import re
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 from dataclasses import dataclass
 
 from pydantic import MySQLDsn
@@ -149,7 +149,7 @@ class AppContext:
 
 
 @asynccontextmanager
-async def app_lifespan(app: FastMCP) -> AsyncIterator[AppContext]:
+async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
     tidb = None
     try:
         log.info("Starting TiDB Connector...")
@@ -172,7 +172,7 @@ async def app_lifespan(app: FastMCP) -> AsyncIterator[AppContext]:
 
 
 # MCP Server
-mcp = FastMCP(
+mcp = MCPServer(
     "tidb",
     instructions="""You are a tidb database expert, you can help me query, create, and execute sql
 statements on the tidb database.
