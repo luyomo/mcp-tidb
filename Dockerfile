@@ -3,8 +3,15 @@ FROM python:3.11-slim
 # Install uv for fast Python package execution
 RUN pip install uv
 
-# Install pytidb with mcp extras
-RUN uv pip install --system "pytidb[mcp]"
+WORKDIR /app
+
+# Copy the local source so the image contains the migrated (mcp 2.x) code,
+# instead of pulling the published pytidb release from PyPI.
+COPY pyproject.toml README.md ./
+COPY pytidb ./pytidb
+
+# Install the local pytidb with the mcp extra.
+RUN uv pip install --system ".[mcp]"
 
 EXPOSE 8080
 
