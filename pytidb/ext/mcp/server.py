@@ -12,6 +12,7 @@ from pydantic import MySQLDsn
 
 from pytidb import TiDBClient
 from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN
+from pytidb.ext.mcp import auth as mcp_auth
 
 # Configure logging
 logging.basicConfig(
@@ -171,6 +172,48 @@ async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
             tidb.disconnect()
 
 
+# Authentication / authorization (enforced on the SSE transport)
+#
+# Authentication is enabled by setting TIDB_MCP_RESOURCE_URL to this server's
+# public URL. The server then acts as an OAuth 2.0 resource server: requests without
+# a valid Keycloak-issued bearer token are rejected with 401 + protected-resource
+# metadata. Per-tool permissions are declared on each tool below.
+AUTH_ENABLED = bool(os.getenv("TIDB_MCP_RESOURCE_URL"))
+TOOL_PERMISSIONS = mcp_auth.parse_tool_permissions(
+    os.getenv("TIDB_MCP_TOOL_PERMISSIONS")
+)
+
+_auth_settings = None
+_token_verifier = None
+if AUTH_ENABLED:
+    discovery_url = os.getenv(
+        "TIDB_MCP_OIDC_DISCOVERY_URL", mcp_auth.DEFAULT_DISCOVERY_URL
+    )
+    issuer_url = os.getenv("TIDB_MCP_ISSUER_URL") or mcp_auth.derive_issuer_url(
+        discovery_url
+    )
+    _token_verifier = mcp_auth.OIDCTokenVerifier(
+        discovery_url,
+        audience=os.getenv("TIDB_MCP_AUDIENCE") or None,
+    )
+    _auth_settings = mcp_auth.build_auth_settings(
+        issuer_url=issuer_url,
+        resource_url=os.environ["TIDB_MCP_RESOURCE_URL"],
+        required_scopes=mcp_auth.split_csv(os.getenv("TIDB_MCP_REQUIRED_SCOPES")),
+    )
+    log.info(
+        "Authentication enabled: issuer=%s resource=%s",
+        issuer_url,
+        _auth_settings.resource_server_url,
+    )
+else:
+    log.info(
+        "Authentication disabled: set TIDB_MCP_RESOURCE_URL to require a bearer token."
+    )
+
+mcp_auth.configure_permissions(enabled=AUTH_ENABLED, overrides=TOOL_PERMISSIONS)
+
+
 # MCP Server
 mcp = MCPServer(
     "tidb",
@@ -205,6 +248,8 @@ via the `<db_name>.<table_name>` syntax.
 
     """,
     lifespan=app_lifespan,
+    auth=_auth_settings,
+    token_verifier=_token_verifier,
 )
 
 
@@ -212,6 +257,7 @@ via the `<db_name>.<table_name>` syntax.
 
 
 @mcp.tool(description="Show all databases in the tidb cluster")
+@mcp_auth.require_permissions(mcp_auth.READ)
 def show_databases(ctx: Context) -> list[dict]:
     tidb = ctx.request_context.lifespan_context.tidb
     try:
@@ -230,6 +276,7 @@ def show_databases(ctx: Context) -> list[dict]:
     database before you execute the sql statements.
     """
 )
+@mcp_auth.require_permissions(mcp_auth.READ)
 def switch_database(
     ctx: Context,
     db_name: str,
@@ -245,6 +292,7 @@ def switch_database(
 
 
 @mcp.tool(description="Show all tables in the database")
+@mcp_auth.require_permissions(mcp_auth.READ)
 def show_tables(ctx: Context) -> list[str]:
     tidb: TiDBConnector = ctx.request_context.lifespan_context.tidb
     try:
@@ -261,6 +309,7 @@ def show_tables(ctx: Context) -> list[str]:
     - using db_query to execute SELECT / SHOW / DESCRIBE / EXPLAIN ... read-only statements
     """
 )
+@mcp_auth.require_permissions(mcp_auth.READ)
 def db_query(ctx: Context, sql_stmt: str) -> list[dict]:
     tidb: TiDBConnector = ctx.request_context.lifespan_context.tidb
     try:
@@ -278,6 +327,7 @@ def db_query(ctx: Context, sql_stmt: str) -> list[dict]:
     - the sql statements will be executed in the same transaction
     """
 )
+@mcp_auth.require_permissions(mcp_auth.WRITE, mcp_auth.ADMIN)
 def db_execute(ctx: Context, sql_stmts) -> list[dict]:
     tidb: TiDBConnector = ctx.request_context.lifespan_context.tidb
     try:
@@ -293,6 +343,7 @@ def db_execute(ctx: Context, sql_stmts) -> list[dict]:
     Create a new database user, will return the username with prefix
     """
 )
+@mcp_auth.require_permissions(mcp_auth.ADMIN)
 def db_create_user(ctx: Context, username: str, password: str) -> str:
     tidb: TiDBConnector = ctx.request_context.lifespan_context.tidb
     try:
@@ -308,6 +359,7 @@ def db_create_user(ctx: Context, username: str, password: str) -> str:
     Remove a database user in TiDB cluster.
     """
 )
+@mcp_auth.require_permissions(mcp_auth.ADMIN)
 def db_remove_user(ctx: Context, username: str):
     tidb: TiDBConnector = ctx.request_context.lifespan_context.tidb
     try:
