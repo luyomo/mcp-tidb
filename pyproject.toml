@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.scripts]
-tidb-mcp-server = "pytidb.ext.mcp:main"
+yomo-mcp-server = "pytidb.ext.mcp:main"
+yomo-mcp-admin = "pytidb.ext.mcp.admin:main"
 
 [project.optional-dependencies]
 mcp = [

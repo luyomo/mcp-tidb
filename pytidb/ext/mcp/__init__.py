@@ -29,12 +29,12 @@ def main(
     host: str = "127.0.0.1",
     port: int = 8000,
 ):
-    log.info("Starting tidb mcp server...")
+    log.info("Starting yomo mcp server...")
     if transport == "sse":
         if not AUTH_ENABLED:
             log.warning(
                 "SSE transport is running without authentication. "
-                "Set TIDB_MCP_RESOURCE_URL to require a bearer token."
+                "Set YOMO_MCP_RESOURCE_URL to require a bearer token."
             )
         # In mcp 2.x, transport-specific params (host/port) moved off the
         # MCPServer constructor onto run().

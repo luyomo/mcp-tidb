@@ -1,4 +1,4 @@
-"""OAuth 2.0 / OIDC authentication and authorization for the TiDB MCP server.
+"""OAuth 2.0 / OIDC authentication and authorization for the yomo MCP server.
 
 The MCP server acts as an OAuth 2.0 **Resource Server** (RFC 9728) while Keycloak
 acts as the **Authorization Server**.  Access tokens issued by Keycloak are
@@ -11,26 +11,26 @@ same checks work for scope- and role-based Keycloak setups.
 
 Configuration is read from the environment (``.env`` is loaded by ``server.py``):
 
-``TIDB_MCP_OIDC_DISCOVERY_URL``
+``YOMO_MCP_OIDC_DISCOVERY_URL``
     OIDC discovery document of the authorization server.  Defaults to the TiDB
     Cloud Keycloak realm.
 
-``TIDB_MCP_ISSUER_URL``
+``YOMO_MCP_ISSUER_URL``
     Authorization server issuer (the token ``iss`` claim).  Derived from the
     discovery URL by default.
 
-``TIDB_MCP_RESOURCE_URL``
+``YOMO_MCP_RESOURCE_URL``
     Public URL of this MCP server, used as the OAuth resource identifier.  Setting
     it enables authentication; leaving it unset runs the server unauthenticated.
 
-``TIDB_MCP_AUDIENCE``
+``YOMO_MCP_AUDIENCE``
     Optional expected ``aud`` claim.  When unset the audience is not verified.
 
-``TIDB_MCP_REQUIRED_SCOPES``
+``YOMO_MCP_REQUIRED_SCOPES``
     Optional comma-separated scopes required on every request, advertised as
     ``scopes_supported`` in the protected-resource metadata.
 
-``TIDB_MCP_TOOL_PERMISSIONS``
+``YOMO_MCP_TOOL_PERMISSIONS``
     Optional per-tool permission overrides, ``tool=perm1|perm2;tool2=perm``.
     Entries override the defaults declared on each tool.
 """
@@ -53,7 +53,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 
-log = logging.getLogger("tidb_mcp_server.auth")
+log = logging.getLogger("yomo_mcp_server.auth")
 
 DEFAULT_DISCOVERY_URL = (
     "https://auth.tidbkit.com/realms/mcp/.well-known/openid-configuration"
@@ -64,7 +64,7 @@ _DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
 #: Outbound ``User-Agent`` for authorization-server requests.  Some deployments
 #: (e.g. behind Cloudflare's WAF) reject the default ``Python-urllib`` agent with
 #: HTTP 403, which would break OIDC discovery and JWKS retrieval.
-_HTTP_USER_AGENT = "tidb-mcp-server/1.0"
+_HTTP_USER_AGENT = "yomo-mcp-server/1.0"
 
 #: Permissions used by the default tool matrix below.
 READ = "tidb-mcp:read"
@@ -87,7 +87,7 @@ def split_csv(value: str | None) -> list[str]:
 
 
 def parse_tool_permissions(value: str | None) -> dict[str, tuple[str, ...]]:
-    """Parse ``TIDB_MCP_TOOL_PERMISSIONS`` into a tool -> permissions mapping."""
+    """Parse ``YOMO_MCP_TOOL_PERMISSIONS`` into a tool -> permissions mapping."""
     permissions: dict[str, tuple[str, ...]] = {}
     if not value:
         return permissions
@@ -98,7 +98,7 @@ def parse_tool_permissions(value: str | None) -> dict[str, tuple[str, ...]]:
         tool, sep, perms = entry.partition("=")
         if not sep:
             raise ValueError(
-                "Invalid TIDB_MCP_TOOL_PERMISSIONS entry, expected 'tool=perm1|perm2': "
+                "Invalid YOMO_MCP_TOOL_PERMISSIONS entry, expected 'tool=perm1|perm2': "
                 f"{entry!r}"
             )
         permissions[tool.strip()] = tuple(
@@ -117,7 +117,7 @@ def build_auth_settings(
 
     ``validate_token_resource`` is disabled: Keycloak stamps the client into the
     ``aud`` claim rather than the resource indicator, so the token's audience is
-    verified inside :class:`OIDCTokenVerifier` (when ``TIDB_MCP_AUDIENCE`` is set)
+    verified inside :class:`OIDCTokenVerifier` (when ``YOMO_MCP_AUDIENCE`` is set)
     instead of by the SDK's bearer middleware.
     """
     return AuthSettings(
@@ -279,11 +279,22 @@ def _granted_permissions() -> set[str]:
     return set(token.scopes) if token else set()
 
 
+def current_subject() -> str | None:
+    """Return the stable identifier (``sub`` claim) of the authenticated caller.
+
+    Returns ``None`` on the unauthenticated stdio transport.
+    """
+    token = get_access_token()
+    if token is None:
+        return None
+    return token.subject or token.claims.get("sub")
+
+
 def require_permissions(*permissions: str) -> Callable:
     """Allow a tool only when the caller holds at least one of ``permissions``.
 
     The check is a no-op while enforcement is disabled (stdio transport, or when
-    ``TIDB_MCP_RESOURCE_URL`` is unset).  ``TIDB_MCP_TOOL_PERMISSIONS`` can override
+    ``YOMO_MCP_RESOURCE_URL`` is unset).  ``YOMO_MCP_TOOL_PERMISSIONS`` can override
     the required permissions for a tool by name.
     """
 

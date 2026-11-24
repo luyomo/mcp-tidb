@@ -252,6 +252,156 @@ with tidb_client.session() as session:
 - 🔌 [Built-in MCP support](https://pingcap.github.io/ai/integrations/mcp)
 
 > [!TIP]
-> Click the button below to install **TiDB MCP Server** in Cursor. Then, confirm by clicking **Install** when prompted.
+> Click the button below to install **yomo MCP Server** in Cursor. Then, confirm by clicking **Install** when prompted.
 >
-> [![Install TiDB MCP Server](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=TiDB&config=eyJjb21tYW5kIjoidXZ4IC0tZnJvbSBweXRpZGJbbWNwXSB0aWRiLW1jcC1zZXJ2ZXIiLCJlbnYiOnsiVElEQl9IT1NUIjoibG9jYWxob3N0IiwiVElEQl9QT1JUIjoiNDAwMCIsIlRJREJfVVNFUk5BTUUiOiJyb290IiwiVElEQl9QQVNTV09SRCI6IiIsIlRJREJfREFUQUJBU0UiOiJ0ZXN0In19)
+> [![Install yomo MCP Server](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=yomo_mcp&config=eyJjb21tYW5kIjoidXZ4IC0tZnJvbSBweXRpZGJbbWNwXSB5b21vLW1jcC1zZXJ2ZXIiLCJlbnYiOnsiVElEQl9IT1NUIjoibG9jYWxob3N0IiwiVElEQl9QT1JUIjoiNDAwMCIsIlRJREJfVVNFUk5BTUUiOiJyb290IiwiVElEQl9QQVNTV09SRCI6IiIsIlRJREJfREFUQUJBU0UiOiJ0ZXN0In19)
+
+### yomo MCP Server
+
+`yomo-mcp-server` exposes the database tools over MCP. Each tool call resolves a
+connection from a meta database, so clients pass a `user_id` instead of raw
+credentials.
+
+**1. Create the meta schema and tables**
+
+```bash
+mysql -h <host> -P <port> -u <user> -p < docs/ddl/yomo_mcp_meta.sql
+```
+
+**2. Configure the meta database and credential key**
+
+Put these in `.env` (loaded automatically) or the environment:
+
+```bash
+TIDB_HOST=127.0.0.1
+TIDB_PORT=4000
+TIDB_USERNAME=root
+TIDB_PASSWORD=
+YOMO_MCP_META_DATABASE=yomo_mcp_meta              # default
+YOMO_MCP_CREDENTIAL_KEY=$(openssl rand -base64 32)  # generate once, then keep it fixed
+```
+
+`YOMO_MCP_CREDENTIAL_KEY` seals the stored credentials. It must stay the same
+across the server and the admin CLI, or decryption of existing rows fails.
+
+**3. Register a connection**
+
+`yomo-mcp-admin` writes connection profiles and credentials into the meta
+database. Every credential is verified with a live connection test before it is
+saved, and the password is sealed with AES-256-GCM using
+`YOMO_MCP_CREDENTIAL_KEY`. Install it with:
+
+```bash
+pip install "pytidb[mcp]"
+```
+
+or run it through the running container (which already has `.env` loaded):
+
+```bash
+docker exec -it yomo-mcp-server yomo-mcp-admin --help
+```
+
+Commands:
+
+| Command | Purpose |
+|---------|---------|
+| `register`  | Create a connection profile **and** its first database user |
+| `add-user`  | Add another database user (credential) to an existing profile |
+| `list`      | Show stored profiles and their users (credentials masked) |
+
+Register a connection (non-interactive; omit `--password` to be prompted):
+
+```bash
+yomo-mcp-admin register \
+  --sub <oidc-sub> \
+  --db-name <target-db> \
+  --db-type tidb \
+  --endpoint <host> \
+  --port 4000 \
+  --description "my cluster" \
+  --user-name <db-user> \
+  --password '<db-password>' \
+  --user-description "read-write user"
+```
+
+`--sub` is the owner identifier. With Keycloak auth enabled, it must match the
+token's `sub` claim (the Keycloak user UUID); while auth is disabled, any string
+works. Add another user to an existing profile:
+
+```bash
+yomo-mcp-admin add-user \
+  --db-id <profile-id> \
+  --user-name <db-user> \
+  --password '<db-password>'
+```
+
+List what is stored:
+
+```bash
+yomo-mcp-admin list            # all profiles
+yomo-mcp-admin list --sub <sub>
+```
+
+`register`/`add-user` print the new profile `id` and database-user `id`; pass
+the **user id** to the MCP database-operation tools.
+
+**4. Start the server**
+
+```bash
+yomo-mcp-server                                        # stdio (default)
+yomo-mcp-server --transport sse --host 0.0.0.0 --port 8080
+```
+
+Or via Docker Compose:
+
+```bash
+docker compose up -d
+```
+
+Clients then call `list_db_info` → `list_db_users` to obtain a `user_id`, and
+pass it to the database-operation tools.
+
+**5. Verify the service**
+
+Check the container, the SSE handshake, and the tool list:
+
+```bash
+docker ps --filter name=yomo-mcp-server
+docker logs --tail 20 yomo-mcp-server
+curl -sN http://localhost:18083/sse     # Ctrl-C after "event: endpoint"
+```
+
+Run an end-to-end tool-chain check from inside the container:
+
+```bash
+docker exec -i yomo-mcp-server python - <<'PY'
+import anyio
+from mcp.client.sse import sse_client
+from mcp import ClientSession
+
+async def call(s, name, args):
+    r = await s.call_tool(name, args)
+    print(f"{name}{args} -> is_error={r.is_error} {r.content}")
+
+async def main():
+    async with sse_client("http://127.0.0.1:8080/sse") as (r, w):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            print("tools:", [t.name for t in (await s.list_tools()).tools])
+            await call(s, "list_db_info",  {"sub": "<oidc-sub>"})
+            await call(s, "list_db_users", {"db_id": 1})
+            await call(s, "show_databases", {"user_id": 1})   # real data
+            await call(s, "show_tables",    {"user_id": 1})
+            await call(s, "db_query",       {"user_id": 1,
+                                             "sql_stmt": "SELECT CURRENT_USER()"})
+            await call(s, "show_databases", {"user_id": 999999})  # expect error
+
+anyio.run(main)
+PY
+```
+
+Expected: `list_db_info`/`list_db_users` return the registered rows,
+`show_databases`/`show_tables`/`db_query` return real data from the target
+database, and the bogus `user_id` returns `is_error=True`. When authentication
+is enabled (set `YOMO_MCP_RESOURCE_URL`), every request must carry a valid
+bearer token; without one the calls above return `401`.

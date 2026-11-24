@@ -1,0 +1,237 @@
+"""Read-only access to the MCP meta database.
+
+The MCP server keeps its connection registry in a small "meta" schema
+(``yomo_mcp_meta``, see ``docs/ddl/yomo_mcp_meta.sql``):
+
+* ``connections``       - connection profiles (endpoint / port / database ...)
+* ``connection_users``  - the database users (credentials) of a profile
+
+The schema is **read-only** from the server's point of view: rows are written by
+an external provisioning process.  This module only reads them and decrypts the
+stored credentials, so tools can open a connection on the user's behalf.
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from pytidb import TiDBClient
+
+log = logging.getLogger("yomo_mcp_server.store")
+
+#: Database holding the meta tables.  Overridable with ``YOMO_MCP_META_DATABASE``.
+DEFAULT_META_DATABASE = "yomo_mcp_meta"
+
+#: Environment variable holding the base64-encoded AES-256 key.
+CREDENTIAL_KEY_ENV = "YOMO_MCP_CREDENTIAL_KEY"
+
+#: Nonce length used by :class:`CredentialCipher` (AES-GCM).
+_NONCE_LEN = 12
+
+
+class CredentialCipher:
+    """Decrypt credentials stored in ``connection_users.masked_credentials``.
+
+    Credentials are sealed with AES-256-GCM.  The key is a base64-encoded
+    32-byte value read from :data:`CREDENTIAL_KEY_ENV`; a sealed value is the
+    base64 encoding of ``nonce(12 bytes) || ciphertext+tag``.
+    """
+
+    def __init__(self, key_b64: Optional[str] = None):
+        key_b64 = key_b64 or os.getenv(CREDENTIAL_KEY_ENV)
+        self._key: Optional[bytes] = None
+        if key_b64:
+            self._key = base64.b64decode(key_b64)
+            if len(self._key) != 32:
+                raise ValueError(
+                    f"{CREDENTIAL_KEY_ENV} must decode to 32 bytes for AES-256-GCM"
+                )
+
+    def decrypt(self, sealed: Any) -> str:
+        """Return the plaintext secret for a sealed value from the meta table."""
+        if self._key is None:
+            raise RuntimeError(
+                f"{CREDENTIAL_KEY_ENV} is not set; cannot decrypt stored credentials"
+            )
+        # Lazy import keeps `cryptography` an optional runtime dependency.
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        raw = base64.b64decode(sealed)
+        nonce, ciphertext = raw[:_NONCE_LEN], raw[_NONCE_LEN:]
+        return AESGCM(self._key).decrypt(nonce, ciphertext, None).decode("utf-8")
+
+    def encrypt(self, plaintext: str) -> str:
+        """Seal a plaintext secret into the format expected by :meth:`decrypt`."""
+        if self._key is None:
+            raise RuntimeError(
+                f"{CREDENTIAL_KEY_ENV} is not set; cannot encrypt credentials"
+            )
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        nonce = os.urandom(_NONCE_LEN)
+        ciphertext = AESGCM(self._key).encrypt(
+            nonce, plaintext.encode("utf-8"), None
+        )
+        return base64.b64encode(nonce + ciphertext).decode("ascii")
+
+
+def connect_meta_client() -> TiDBClient:
+    """Open a client on the meta database using the standard ``TIDB_*`` env vars.
+
+    Shared by the MCP server and the admin CLI so both always target the same
+    meta database (``YOMO_MCP_META_DATABASE``, default ``yomo_mcp_meta``).
+    """
+    meta_database = os.getenv("YOMO_MCP_META_DATABASE", DEFAULT_META_DATABASE)
+    database_url = os.getenv("TIDB_DATABASE_URL") or None
+    client = TiDBClient.connect(
+        url=database_url,
+        host=os.getenv("TIDB_HOST", "127.0.0.1"),
+        port=int(os.getenv("TIDB_PORT", "4000")),
+        username=os.getenv("TIDB_USERNAME", "root"),
+        password=os.getenv("TIDB_PASSWORD", ""),
+        database=meta_database,
+    )
+    if database_url:
+        client.use_database(meta_database)
+    return client
+
+
+@dataclass
+class TargetConnection:
+    """A resolved connection: profile + credentials for one database user."""
+
+    user_id: int
+    pt_id: int
+    endpoint: str
+    port: int
+    db_name: str
+    db_type: str
+    user_name: str
+    password: str
+
+
+class MetaStore:
+    """Access to the meta tables.
+
+    The MCP server only uses the read methods; the write helpers at the bottom
+    of this class are used by the admin CLI (``yomo-mcp-admin``) until the web UI
+    replaces it.
+    """
+
+    def __init__(self, client: TiDBClient, cipher: CredentialCipher):
+        self._client = client
+        self._cipher = cipher
+
+    def list_connections(self, sub: Optional[str] = None) -> list[dict]:
+        """List connection profiles, optionally filtered to one owner (``sub``)."""
+        if sub:
+            return self._client.query(
+                "SELECT id, sub, db_name, db_type, description, endpoint, port "
+                "FROM connections WHERE sub = :sub ORDER BY id",
+                {"sub": sub},
+            ).to_list()
+        return self._client.query(
+            "SELECT id, sub, db_name, db_type, description, endpoint, port "
+            "FROM connections ORDER BY id"
+        ).to_list()
+
+    def get_connection(self, db_id: int) -> Optional[dict]:
+        """Return a single connection profile by id, or ``None``."""
+        rows = self._client.query(
+            "SELECT id, sub, db_name, db_type, description, endpoint, port "
+            "FROM connections WHERE id = :id",
+            {"id": db_id},
+        ).to_list()
+        return rows[0] if rows else None
+
+    def list_connection_users(self, db_id: int) -> list[dict]:
+        """List the database users of a connection profile, credentials masked."""
+        rows = self._client.query(
+            "SELECT id, pt_id, user_name, description FROM connection_users "
+            "WHERE pt_id = :pt_id ORDER BY id",
+            {"pt_id": db_id},
+        ).to_list()
+        for row in rows:
+            row["masked_credentials"] = "****"
+        return rows
+
+    def resolve(self, user_id: int) -> TargetConnection:
+        """Resolve a database user id into the info needed to connect."""
+        rows = self._client.query(
+            "SELECT u.id AS user_id, u.pt_id, u.user_name, u.masked_credentials, "
+            "       c.endpoint, c.port, c.db_name, c.db_type "
+            "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
+            "WHERE u.id = :user_id",
+            {"user_id": user_id},
+        ).to_list()
+        if not rows:
+            raise ValueError(f"No database user found with id {user_id}")
+        row = rows[0]
+        return TargetConnection(
+            user_id=row["user_id"],
+            pt_id=row["pt_id"],
+            endpoint=row["endpoint"],
+            port=row["port"],
+            db_name=row["db_name"],
+            db_type=row["db_type"],
+            user_name=row["user_name"],
+            password=self._cipher.decrypt(row["masked_credentials"]),
+        )
+
+    # Write helpers (used by the admin CLI only) -------------------------------
+
+    def insert_connection(
+        self,
+        *,
+        sub: str,
+        db_name: str,
+        db_type: str,
+        endpoint: str,
+        port: int,
+        description: str = "",
+    ) -> int:
+        """Insert a connection profile and return its new id."""
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO connections "
+                "(sub, db_name, db_type, description, endpoint, port) "
+                "VALUES (:sub, :db_name, :db_type, :description, :endpoint, :port)",
+                {
+                    "sub": sub,
+                    "db_name": db_name,
+                    "db_type": db_type,
+                    "description": description,
+                    "endpoint": endpoint,
+                    "port": port,
+                },
+                raise_error=True,
+            )
+            return int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
+
+    def insert_connection_user(
+        self,
+        *,
+        pt_id: int,
+        user_name: str,
+        password: str,
+        description: str = "",
+    ) -> int:
+        """Seal ``password`` and insert a database user, returning its new id."""
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO connection_users "
+                "(pt_id, user_name, masked_credentials, description) "
+                "VALUES (:pt_id, :user_name, :masked_credentials, :description)",
+                {
+                    "pt_id": pt_id,
+                    "user_name": user_name,
+                    "masked_credentials": self._cipher.encrypt(password),
+                    "description": description,
+                },
+                raise_error=True,
+            )
+            return int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
