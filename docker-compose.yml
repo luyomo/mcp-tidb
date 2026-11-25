@@ -31,6 +31,32 @@ services:
       # credentials can no longer be decrypted. Generate with:
       #   openssl rand -base64 32
       YOMO_MCP_CREDENTIAL_KEY: ${YOMO_MCP_CREDENTIAL_KEY:?set YOMO_MCP_CREDENTIAL_KEY in .env}
-      # --- Optional: OAuth 2.0 auth for SSE (set to this server's public URL) ---
+      # --- OAuth 2.0 auth for SSE (this server is an RFC 9728 resource server) ---
+      # Setting YOMO_MCP_RESOURCE_URL enables auth: use this server's public URL
+      # WITHOUT the /sse path. Leave empty to run unauthenticated (dev only).
+      # For production: https://mcp.tidbkit.com
       YOMO_MCP_RESOURCE_URL: ${YOMO_MCP_RESOURCE_URL:-}
+      # Authorization server (Keycloak) discovery document. Optional: the code
+      # default already points at the tidbkit realm, so this is only needed if the
+      # realm/issuer moves. The server fetches jwks_uri/issuer from here on the
+      # first token to verify signatures.
+      YOMO_MCP_OIDC_DISCOVERY_URL: ${YOMO_MCP_OIDC_DISCOVERY_URL:-https://auth.tidbkit.com/realms/mcp/.well-known/openid-configuration}
+      # Advertised AS issuer (token `iss`). Optional: derived from the discovery
+      # URL when unset. Must agree with the discovery document.
+      YOMO_MCP_ISSUER_URL: ${YOMO_MCP_ISSUER_URL:-https://auth.tidbkit.com/realms/mcp}
+      # Expected `aud` claim. IMPORTANT: Keycloak access tokens carry aud="account"
+      # by default, NOT the client id (the client id is in `azp`). So do NOT set
+      # this to "tidb-mcp-trae" - that rejects every token. Leave empty to skip the
+      # aud check, or set it to the value added by a Keycloak "Audience" mapper
+      # (recommended: https://mcp.tidbkit.com).
+      YOMO_MCP_AUDIENCE: ${YOMO_MCP_AUDIENCE:-}
+      # Baseline scopes required on every request; also advertised as
+      # scopes_supported in the protected-resource metadata (so clients request
+      # only these).
+      YOMO_MCP_REQUIRED_SCOPES: ${YOMO_MCP_REQUIRED_SCOPES:-tidb-mcp:read}
+      # Per-tool permission overrides: tool=perm1|perm2;tool2=perm. Grants are the
+      # union of OAuth scopes and Keycloak roles (realm_access/resource_access).
+      # Keep write/admin as per-user ROLES, not client scopes, for real per-user
+      # authorization.
+      YOMO_MCP_TOOL_PERMISSIONS: ${YOMO_MCP_TOOL_PERMISSIONS:-db_execute=tidb-mcp:write|tidb-mcp:admin;db_create_user=tidb-mcp:admin;db_remove_user=tidb-mcp:admin}
     restart: unless-stopped
