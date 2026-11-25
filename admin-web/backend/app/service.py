@@ -1,0 +1,231 @@
+"""Domain logic for managing connection profiles and credentials.
+
+Thin layer over the MCP meta store (``pytidb.ext.mcp.store``): it enforces
+ownership (every row belongs to the caller's OIDC ``sub``) and verifies new
+credentials with a live connection test before anything is persisted.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from pytidb import TiDBClient
+from pytidb.ext.mcp.store import CredentialCipher, MetaStore, connect_meta_client
+
+log = logging.getLogger("mcp_admin.service")
+
+
+class NotFoundError(Exception):
+    """The requested profile / user does not exist."""
+
+
+class ForbiddenError(Exception):
+    """The resource exists but belongs to a different owner."""
+
+
+class ConnectionTestError(Exception):
+    """The supplied credentials failed a live connection test."""
+
+
+class AdminService:
+    """Owns the meta-database client and the ownership rules for the API."""
+
+    def __init__(self) -> None:
+        self._client = connect_meta_client()
+        self._meta = MetaStore(self._client, CredentialCipher())
+
+    def close(self) -> None:
+        self._client.disconnect()
+
+    # -- ownership helpers ---------------------------------------------------
+
+    def _owned_connection(self, sub: str, db_id: int) -> dict[str, Any]:
+        profile = self._meta.get_connection(db_id)
+        if profile is None:
+            raise NotFoundError(f"No connection profile with id={db_id}")
+        if profile["sub"] != sub:
+            raise ForbiddenError("Connection profile belongs to another user")
+        return profile
+
+    def _owned_user(
+        self, sub: str, user_id: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        user = self._meta.get_connection_user(user_id)
+        if user is None:
+            raise NotFoundError(f"No database user with id={user_id}")
+        profile = self._owned_connection(sub, int(user["pt_id"]))
+        return profile, user
+
+    @staticmethod
+    def _masked(user: dict[str, Any]) -> dict[str, Any]:
+        return {**user, "masked_credentials": "****"}
+
+    # -- connection test -----------------------------------------------------
+
+    def test_connection(
+        self,
+        *,
+        endpoint: str,
+        port: int,
+        user_name: str,
+        password: str,
+        db_name: str,
+    ) -> str:
+        """Open a live connection and return the server version, or raise."""
+        client = None
+        try:
+            client = TiDBClient.connect(
+                host=endpoint,
+                port=port,
+                username=user_name,
+                password=password,
+                database=db_name,
+            )
+            return str(client.query("SELECT VERSION()").scalar())
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller as 400
+            raise ConnectionTestError(str(exc)) from exc
+        finally:
+            if client is not None:
+                client.disconnect()
+
+    # -- connection profiles -------------------------------------------------
+
+    def list_connections(self, sub: str) -> list[dict[str, Any]]:
+        return self._meta.list_connections(sub)
+
+    def get_connection(self, sub: str, db_id: int) -> dict[str, Any]:
+        return self._owned_connection(sub, db_id)
+
+    def create_connection(
+        self,
+        sub: str,
+        *,
+        db_name: str,
+        db_type: str,
+        endpoint: str,
+        port: int,
+        description: str,
+        user_name: str,
+        password: str,
+        user_description: str,
+    ) -> dict[str, Any]:
+        # Verify before persisting: never store unreachable credentials.
+        self.test_connection(
+            endpoint=endpoint,
+            port=port,
+            user_name=user_name,
+            password=password,
+            db_name=db_name,
+        )
+        db_id = self._meta.insert_connection(
+            sub=sub,
+            db_name=db_name,
+            db_type=db_type,
+            endpoint=endpoint,
+            port=port,
+            description=description,
+        )
+        self._meta.insert_connection_user(
+            pt_id=db_id,
+            user_name=user_name,
+            password=password,
+            description=user_description,
+        )
+        return self._owned_connection(sub, db_id)
+
+    def update_connection(
+        self,
+        sub: str,
+        db_id: int,
+        *,
+        db_name: str,
+        db_type: str,
+        endpoint: str,
+        port: int,
+        description: str,
+    ) -> dict[str, Any]:
+        self._owned_connection(sub, db_id)
+        self._meta.update_connection(
+            db_id,
+            db_name=db_name,
+            db_type=db_type,
+            endpoint=endpoint,
+            port=port,
+            description=description,
+        )
+        return self._owned_connection(sub, db_id)
+
+    def delete_connection(self, sub: str, db_id: int) -> None:
+        self._owned_connection(sub, db_id)
+        self._meta.delete_connection(db_id)
+
+    # -- database users (credentials) ----------------------------------------
+
+    def list_users(self, sub: str, db_id: int) -> list[dict[str, Any]]:
+        self._owned_connection(sub, db_id)
+        return self._meta.list_connection_users(db_id)
+
+    def add_user(
+        self,
+        sub: str,
+        db_id: int,
+        *,
+        user_name: str,
+        password: str,
+        description: str,
+    ) -> dict[str, Any]:
+        profile = self._owned_connection(sub, db_id)
+        self.test_connection(
+            endpoint=profile["endpoint"],
+            port=profile["port"],
+            user_name=user_name,
+            password=password,
+            db_name=profile["db_name"],
+        )
+        user_id = self._meta.insert_connection_user(
+            pt_id=db_id,
+            user_name=user_name,
+            password=password,
+            description=description,
+        )
+        user = self._meta.get_connection_user(user_id)
+        assert user is not None
+        return self._masked(user)
+
+    def update_user(
+        self,
+        sub: str,
+        user_id: int,
+        *,
+        user_name: str | None,
+        password: str | None,
+        description: str | None,
+    ) -> dict[str, Any]:
+        profile, user = self._owned_user(sub, user_id)
+        new_name = user_name or user["user_name"]
+        new_description = (
+            description if description is not None else (user["description"] or "")
+        )
+        new_password = password or None
+        if new_password:
+            self.test_connection(
+                endpoint=profile["endpoint"],
+                port=profile["port"],
+                user_name=new_name,
+                password=new_password,
+                db_name=profile["db_name"],
+            )
+        self._meta.update_connection_user(
+            user_id,
+            user_name=new_name,
+            password=new_password,
+            description=new_description,
+        )
+        updated = self._meta.get_connection_user(user_id)
+        assert updated is not None
+        return self._masked(updated)
+
+    def delete_user(self, sub: str, user_id: int) -> None:
+        self._owned_user(sub, user_id)
+        self._meta.delete_connection_user(user_id)

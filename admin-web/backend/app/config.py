@@ -1,0 +1,64 @@
+"""Runtime configuration for the MCP admin backend.
+
+All values come from the environment (``.env`` is loaded in :mod:`app.main`).
+The meta-database connection itself reuses the same ``TIDB_*`` / ``YOMO_MCP_*``
+variables as the MCP server, so the admin UI always writes to the same registry.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+#: OIDC discovery document of the authorization server (Keycloak realm `mcp`).
+DEFAULT_DISCOVERY_URL = (
+    "https://auth.tidbkit.com/realms/mcp/.well-known/openid-configuration"
+)
+
+_DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
+
+#: Browser origins allowed to call this API. The dev server and the prod host.
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "https://mcp-admin.tidbkit.com",
+]
+
+
+def csv(value: str | None) -> list[str]:
+    """Split a comma-separated value, dropping empty entries."""
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def derive_issuer_url(discovery_url: str) -> str:
+    """Best-effort derivation of the issuer from a Keycloak discovery URL."""
+    if discovery_url.endswith(_DISCOVERY_SUFFIX):
+        return discovery_url[: -len(_DISCOVERY_SUFFIX)]
+    return discovery_url
+
+
+@dataclass(frozen=True)
+class Settings:
+    oidc_discovery_url: str
+    issuer_url: str
+    audience: str | None
+    required_scopes: list[str] = field(default_factory=list)
+    cors_origins: list[str] = field(default_factory=list)
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+
+def load_settings() -> Settings:
+    discovery_url = os.getenv("MCP_ADMIN_OIDC_DISCOVERY_URL", DEFAULT_DISCOVERY_URL)
+    issuer_url = os.getenv("MCP_ADMIN_ISSUER_URL") or derive_issuer_url(discovery_url)
+    return Settings(
+        oidc_discovery_url=discovery_url,
+        issuer_url=issuer_url,
+        audience=os.getenv("MCP_ADMIN_AUDIENCE") or None,
+        required_scopes=csv(os.getenv("MCP_ADMIN_REQUIRED_SCOPES")),
+        cors_origins=csv(os.getenv("MCP_ADMIN_CORS_ORIGINS"))
+        or list(DEFAULT_CORS_ORIGINS),
+        host=os.getenv("MCP_ADMIN_HOST", "127.0.0.1"),
+        port=int(os.getenv("MCP_ADMIN_PORT", "8000")),
+    )
