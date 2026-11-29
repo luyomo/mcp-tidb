@@ -31,6 +31,13 @@ def csv(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def bool_env(value: str | None, default: bool) -> bool:
+    """Parse a boolean environment value, falling back to ``default``."""
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("true", "1", "yes", "on")
+
+
 def derive_issuer_url(discovery_url: str) -> str:
     """Best-effort derivation of the issuer from a Keycloak discovery URL."""
     if discovery_url.endswith(_DISCOVERY_SUFFIX):
@@ -47,6 +54,13 @@ class Settings:
     cors_origins: list[str] = field(default_factory=list)
     host: str = "127.0.0.1"
     port: int = 8000
+    #: Whether a credential write (save/rotate a DB password) must carry an
+    #: MFA assertion (the token's ``amr`` claim lists a second factor such as
+    #: ``otp``). MFA is enforced at login by Keycloak, so a login token
+    #: satisfies this automatically.
+    require_mfa: bool = True
+    #: Accepted ``amr`` values (authentication method references), e.g. ``otp``.
+    mfa_amr: list[str] = field(default_factory=lambda: ["otp"])
 
 
 def load_settings() -> Settings:
@@ -61,4 +75,6 @@ def load_settings() -> Settings:
         or list(DEFAULT_CORS_ORIGINS),
         host=os.getenv("MCP_ADMIN_HOST", "127.0.0.1"),
         port=int(os.getenv("MCP_ADMIN_PORT", "8000")),
+        require_mfa=bool_env(os.getenv("MCP_ADMIN_REQUIRE_MFA"), True),
+        mfa_amr=csv(os.getenv("MCP_ADMIN_MFA_AMR")) or ["otp"],
     )

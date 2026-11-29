@@ -24,6 +24,9 @@ mcp = [
     "mcp[cli]>=2.0.0,<3",
     "mcp>=2.0.0,<3",
     "pyjwt[crypto]>=2.10.1",
+    # Split-key credential envelope (pytidb.ext.mcp.crypto).
+    "cryptography>=42",
+    "argon2-cffi>=23.1",
 ]
 pandas = [
     "pandas"

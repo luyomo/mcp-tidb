@@ -1,0 +1,79 @@
+
+```sh
+$ docker build -t local/yomo-mcp-server:latest .
+
+$ docker run -d \
+   -p 18085:8080 \
+   -e TIDB_HOST="<tidb-host>" \
+   -e TIDB_PORT="4000" \
+   -e TIDB_USER="<tidb-user>" \
+   -e TIDB_PASSWORD="<tidb-password>" \
+   -e TIDB_DATABASE="<database>" \
+   luyomo/yomo-mcp-server --transport sse --port 8080 
+```
+
+* Authentication (SSE only)
+
+The SSE transport can act as an OAuth 2.0 resource server (RFC 9728) backed by
+Keycloak. Set `YOMO_MCP_RESOURCE_URL` to this server's public URL to enable it;
+requests without a valid Keycloak bearer token are rejected with `401` and a
+`WWW-Authenticate` header pointing at the protected-resource metadata, so clients
+such as VS Code can start the OAuth/PKCE flow automatically.
+
+```sh
+$ docker run -d \
+   -p 18085:8080 \
+   -e TIDB_HOST="<tidb-host>" \
+   -e TIDB_PORT="4000" \
+   -e TIDB_USER="<tidb-user>" \
+   -e TIDB_PASSWORD="<tidb-password>" \
+   -e TIDB_DATABASE="<database>" \
+   -e YOMO_MCP_RESOURCE_URL="https://mcp.example.com" \
+   luyomo/yomo-mcp-server --transport sse --port 8080
+```
+
+| Variable | Description |
+|----------|-------------|
+| `YOMO_MCP_RESOURCE_URL` | Public URL of this MCP server. Setting it enables authentication. |
+| `YOMO_MCP_OIDC_DISCOVERY_URL` | OIDC discovery document. Defaults to `https://auth.tidbkit.com/realms/mcp/.well-known/openid-configuration`. |
+| `YOMO_MCP_ISSUER_URL` | Token `iss` claim. Derived from the discovery URL by default. |
+| `YOMO_MCP_AUDIENCE` | Optional expected `aud` claim. Unverified when unset. |
+| `YOMO_MCP_REQUIRED_SCOPES` | Optional comma-separated scopes required on every request. |
+| `YOMO_MCP_TOOL_PERMISSIONS` | Per-tool permission overrides, `tool=perm1|perm2;tool2=perm`. |
+
+Permissions are matched against the token's OAuth scopes and Keycloak roles
+(`realm_access.roles` / `resource_access.<client>.roles`). By default
+`show_databases`, `switch_database`, `show_tables` and `db_query` require
+`tidb-mcp:read`; `db_execute` requires `tidb-mcp:write` or `tidb-mcp:admin`; and
+`db_create_user` / `db_remove_user` require `tidb-mcp:admin`.
+
+The `stdio` transport cannot carry credentials and therefore always runs
+unauthenticated; authentication is enforced on `sse` only.
+
+* Connect a client (VS Code / Claude Code)
+
+Claude Code is an OAuth-capable MCP client: it reads the protected-resource
+metadata from the server's `401` challenge, discovers the Keycloak realm, and
+completes the login itself, caching and refreshing the access token for you.
+
+1. Add the server, using the same SSE URL as any other client:
+
+```sh
+$ claude mcp add --transport sse yomo-test-db https://mcp.tidbkit.com/sse
+```
+
+2. Start the OAuth login; a browser opens for the Keycloak PKCE flow:
+
+```sh
+$ claude mcp login yomo-test-db
+```
+
+3. Confirm the server is connected:
+
+```sh
+$ claude mcp list
+```
+
+This works because the client runs the OAuth handshake and then stores and
+refreshes the token. Clients that only accept a static `Authorization` header
+(e.g. Trae) cannot run this flow and must supply a bearer token manually.

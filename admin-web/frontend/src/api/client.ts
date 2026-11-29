@@ -7,6 +7,7 @@ import type {
   ConnectionUser,
   ConnectionUserPayload,
   ConnectionUserUpdatePayload,
+  PassphraseVerifyResult,
 } from '../types'
 
 // In dev, Vite proxies /api to the backend (see vite.config.ts), so the base
@@ -15,11 +16,14 @@ const BASE = import.meta.env.VITE_API_BASE_URL ?? ''
 
 export class ApiError extends Error {
   readonly status: number
+  /** Machine-readable error code (e.g. ``mfa_required``), when provided. */
+  readonly code?: string
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -42,17 +46,32 @@ async function request<T>(
   const text = await response.text()
   const body = text ? JSON.parse(text) : null
   if (!response.ok) {
-    const detail = body?.detail ?? body?.message
-    throw new ApiError(
-      response.status,
-      typeof detail === 'string' ? detail : response.statusText,
-    )
+    const detail = body?.detail
+    const code =
+      typeof detail === 'object' && detail !== null
+        ? (detail.code ?? body?.code)
+        : body?.code
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : (typeof detail === 'object' && detail !== null ? detail.message : null) ??
+          response.statusText
+    throw new ApiError(response.status, message, code)
   }
   return body as T
 }
 
 export const api = {
   me: (token: string) => request<{ sub: string }>(token, '/api/me'),
+
+  argon2Salt: (token: string) =>
+    request<{ argon2_salt: string }>(token, '/api/argon2-salt'),
+
+  verifyPassphrase: (token: string, kUser: string) =>
+    request<PassphraseVerifyResult>(token, '/api/verify-passphrase', {
+      method: 'POST',
+      body: JSON.stringify({ k_user: kUser }),
+    }),
 
   listConnections: (token: string) =>
     request<Connection[]>(token, '/api/connections'),

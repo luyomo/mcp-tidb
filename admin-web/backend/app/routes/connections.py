@@ -6,9 +6,13 @@ see and mutate the rows they own.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request, status
+import base64
+import binascii
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from ..schemas import (
+    Argon2SaltOut,
     ConnectionCreate,
     ConnectionOut,
     ConnectionTestRequest,
@@ -18,8 +22,10 @@ from ..schemas import (
     ConnectionUserOut,
     ConnectionUserUpdate,
     IdentityOut,
+    PassphraseVerify,
+    PassphraseVerifyOut,
 )
-from ..security import get_subject
+from ..security import get_subject, get_subject_mfa
 from ..service import AdminService, ConnectionTestError
 
 router = APIRouter(prefix="/api", tags=["connections"])
@@ -30,10 +36,50 @@ def get_service(request: Request) -> AdminService:
     return request.app.state.service
 
 
+def _decode_k_user(value: str) -> bytes:
+    """Decode the client-derived ``K_user`` (base64 of 32 raw bytes)."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="k_user must be valid base64"
+        ) from exc
+    if len(raw) != 32:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="k_user must decode to 32 bytes"
+        )
+    return raw
+
+
 @router.get("/me", response_model=IdentityOut)
 def whoami(sub: str = Depends(get_subject)) -> IdentityOut:
     """Return the authenticated owner identity."""
     return IdentityOut(sub=sub)
+
+
+@router.get("/argon2-salt", response_model=Argon2SaltOut)
+def argon2_salt(
+    sub: str = Depends(get_subject),
+    service: AdminService = Depends(get_service),
+) -> Argon2SaltOut:
+    """Return the caller's Argon2id salt for deriving ``K_user`` in the browser."""
+    salt = service.argon2_salt(sub)
+    return Argon2SaltOut(argon2_salt=base64.b64encode(salt).decode("ascii"))
+
+
+@router.post("/verify-passphrase", response_model=PassphraseVerifyOut)
+def verify_passphrase(
+    payload: PassphraseVerify,
+    sub: str = Depends(get_subject),
+    service: AdminService = Depends(get_service),
+) -> PassphraseVerifyOut:
+    """Verify that the supplied ``K_user`` matches the caller's passphrase.
+
+    Seeds the check blob on first use (always returns ``ok``), then compares
+    against the stored blob on subsequent calls.
+    """
+    ok = service.verify_passphrase(sub, _decode_k_user(payload.k_user))
+    return PassphraseVerifyOut(ok=ok)
 
 
 # -- connection test (declared before the /{db_id} routes) -------------------
@@ -77,7 +123,7 @@ def list_connections(
 )
 def create_connection(
     payload: ConnectionCreate,
-    sub: str = Depends(get_subject),
+    sub: str = Depends(get_subject_mfa),
     service: AdminService = Depends(get_service),
 ) -> dict:
     return service.create_connection(
@@ -90,6 +136,7 @@ def create_connection(
         user_name=payload.user_name,
         password=payload.password,
         user_description=payload.user_description,
+        k_user=_decode_k_user(payload.k_user),
     )
 
 
@@ -149,7 +196,7 @@ def list_users(
 def add_user(
     db_id: int,
     payload: ConnectionUserCreate,
-    sub: str = Depends(get_subject),
+    sub: str = Depends(get_subject_mfa),
     service: AdminService = Depends(get_service),
 ) -> dict:
     return service.add_user(
@@ -158,6 +205,7 @@ def add_user(
         user_name=payload.user_name,
         password=payload.password,
         description=payload.description,
+        k_user=_decode_k_user(payload.k_user),
     )
 
 
@@ -165,15 +213,17 @@ def add_user(
 def update_user(
     user_id: int,
     payload: ConnectionUserUpdate,
-    sub: str = Depends(get_subject),
+    sub: str = Depends(get_subject_mfa),
     service: AdminService = Depends(get_service),
 ) -> dict:
+    k_user = _decode_k_user(payload.k_user) if payload.k_user else None
     return service.update_user(
         sub,
         user_id,
         user_name=payload.user_name,
         password=payload.password,
         description=payload.description,
+        k_user=k_user,
     )
 
 

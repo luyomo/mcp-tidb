@@ -27,3 +27,11 @@ build:
 .PHONY: publish
 publish:
 	@uv publish
+
+# Docker image for the MCP server. Build a specific release with:
+#   make docker_build VERSION=v1.0.4
+VERSION ?= latest
+
+.PHONY: docker_build
+docker_build:
+	docker build -t emaxchou/tidb-lake-mcp:$(VERSION) .

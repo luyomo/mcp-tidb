@@ -20,6 +20,19 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from pytidb import TiDBClient
+from pytidb.ext.mcp.crypto import (
+    SALT_LEN,
+    SealedCredential,
+    ServerKeyring,
+    build_aad,
+    deserialize_sealed,
+    keyring_from_env,
+    open_check_blob,
+    open_credential,
+    seal_check_blob,
+    seal_credential,
+    serialize_sealed,
+)
 
 log = logging.getLogger("yomo_mcp_server.store")
 
@@ -31,6 +44,13 @@ CREDENTIAL_KEY_ENV = "YOMO_MCP_CREDENTIAL_KEY"
 
 #: Nonce length used by :class:`CredentialCipher` (AES-GCM).
 _NONCE_LEN = 12
+
+#: Columns added by ``docs/ddl/migrations/001_credential_v2.sql``.
+_V2_COLUMNS = ("cred_key_version", "hkdf_salt", "aes_nonce", "ciphertext")
+
+
+class CredentialLockedError(RuntimeError):
+    """A v2 credential was requested without the ``K_user`` needed to open it."""
 
 
 class CredentialCipher:
@@ -73,9 +93,7 @@ class CredentialCipher:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         nonce = os.urandom(_NONCE_LEN)
-        ciphertext = AESGCM(self._key).encrypt(
-            nonce, plaintext.encode("utf-8"), None
-        )
+        ciphertext = AESGCM(self._key).encrypt(nonce, plaintext.encode("utf-8"), None)
         return base64.b64encode(nonce + ciphertext).decode("ascii")
 
 
@@ -122,9 +140,43 @@ class MetaStore:
     replaces it.
     """
 
-    def __init__(self, client: TiDBClient, cipher: CredentialCipher):
+    def __init__(
+        self,
+        client: TiDBClient,
+        cipher: CredentialCipher,
+        keyring: Optional[ServerKeyring] = None,
+    ):
         self._client = client
         self._cipher = cipher
+        self._keyring = keyring if keyring is not None else keyring_from_env()
+        self._v2_ready: Optional[bool] = None
+
+    def _supports_v2(self) -> bool:
+        """Whether the split-key envelope columns exist (migration 001 applied).
+
+        Cached, so an un-migrated database keeps working on the legacy path
+        instead of failing every read.
+        """
+        if self._v2_ready is None:
+            placeholders = ", ".join(f":c{i}" for i in range(len(_V2_COLUMNS)))
+            params = {f"c{i}": name for i, name in enumerate(_V2_COLUMNS)}
+            rows = self._client.query(
+                "SELECT COUNT(*) AS n FROM information_schema.columns "
+                "WHERE table_schema = DATABASE() "
+                "AND table_name = 'connection_users' "
+                f"AND column_name IN ({placeholders})",
+                params,
+            ).to_list()
+            found = int(rows[0]["n"]) if rows else 0
+            self._v2_ready = found == len(_V2_COLUMNS)
+        return self._v2_ready
+
+    def _require_v2(self) -> None:
+        if not self._supports_v2():
+            raise RuntimeError(
+                "split-key credential storage requires the schema migration "
+                "docs/ddl/migrations/001_credential_v2.sql"
+            )
 
     def list_connections(self, sub: Optional[str] = None) -> list[dict]:
         """List connection profiles, optionally filtered to one owner (``sub``)."""
@@ -148,6 +200,15 @@ class MetaStore:
         ).to_list()
         return rows[0] if rows else None
 
+    def get_connection_user(self, user_id: int) -> Optional[dict]:
+        """Return a single database user row (including ``pt_id``), or ``None``."""
+        rows = self._client.query(
+            "SELECT id, pt_id, user_name, description FROM connection_users "
+            "WHERE id = :id",
+            {"id": user_id},
+        ).to_list()
+        return rows[0] if rows else None
+
     def list_connection_users(self, db_id: int) -> list[dict]:
         """List the database users of a connection profile, credentials masked."""
         rows = self._client.query(
@@ -159,11 +220,25 @@ class MetaStore:
             row["masked_credentials"] = "****"
         return rows
 
-    def resolve(self, user_id: int) -> TargetConnection:
-        """Resolve a database user id into the info needed to connect."""
+    def resolve(
+        self, user_id: int, *, k_user: Optional[bytes] = None
+    ) -> TargetConnection:
+        """Resolve a database user id into the info needed to connect.
+
+        Reads both storage formats: legacy v1 blobs (sealed with the single
+        static key) and v2 split-key envelopes.  A v2 row needs ``k_user``;
+        without it this raises :class:`CredentialLockedError` so the caller can
+        prompt for an unlock.
+        """
+        v2_cols = (
+            "u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
+            if self._supports_v2()
+            else ""
+        )
         rows = self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, u.masked_credentials, "
-            "       c.endpoint, c.port, c.db_name, c.db_type "
+            f"       {v2_cols}"
+            "       c.sub, c.endpoint, c.port, c.db_name, c.db_type "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
             "WHERE u.id = :user_id",
             {"user_id": user_id},
@@ -179,7 +254,45 @@ class MetaStore:
             db_name=row["db_name"],
             db_type=row["db_type"],
             user_name=row["user_name"],
-            password=self._cipher.decrypt(row["masked_credentials"]),
+            password=self._open_password(row, k_user),
+        )
+
+    def _open_password(self, row: dict, k_user: Optional[bytes]) -> str:
+        """Open a credential row, dispatching on its storage format."""
+        ciphertext = row.get("ciphertext")
+        if not ciphertext:
+            # Legacy v1 row, sealed with the single static key.
+            return self._cipher.decrypt(row["masked_credentials"])
+        if k_user is None:
+            raise CredentialLockedError(
+                f"credential {row['user_id']} uses the split-key envelope and "
+                "needs K_user to unlock"
+            )
+        sealed = SealedCredential(
+            key_version=int(row["cred_key_version"]),
+            hkdf_salt=bytes(row["hkdf_salt"]),
+            aes_nonce=bytes(row["aes_nonce"]),
+            ciphertext=bytes(ciphertext),
+        )
+        return open_credential(
+            sealed,
+            k_user=k_user,
+            keyring=self._keyring,
+            aad=self._row_aad(row),
+        ).decode("utf-8")
+
+    @staticmethod
+    def _row_aad(row: dict) -> bytes:
+        """Rebuild the AAD that binds a row's ciphertext to its context."""
+        return build_aad(
+            sub=row["sub"],
+            cred_id=row["user_id"],
+            key_version=row["cred_key_version"],
+            db_type=row["db_type"],
+            endpoint=row["endpoint"],
+            port=row["port"],
+            db_name=row["db_name"],
+            user_name=row["user_name"],
         )
 
     # Write helpers (used by the admin CLI only) -------------------------------
@@ -235,3 +348,264 @@ class MetaStore:
                 raise_error=True,
             )
             return int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
+
+    def get_or_create_argon2_salt(self, sub: str) -> bytes:
+        """Return the per-``sub`` Argon2id salt, creating it on first use."""
+        rows = self._client.query(
+            "SELECT argon2_salt FROM user_keys WHERE sub = :sub", {"sub": sub}
+        ).to_list()
+        if rows:
+            return bytes(rows[0]["argon2_salt"])
+        salt = os.urandom(SALT_LEN)
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO user_keys (sub, argon2_salt) VALUES (:sub, :salt)",
+                {"sub": sub, "salt": salt},
+                raise_error=True,
+            )
+        return salt
+
+    def get_k_user_check(self, sub: str) -> Optional[SealedCredential]:
+        """Return the stored passphrase check blob, or ``None`` if not set."""
+        rows = self._client.query(
+            "SELECT k_user_check FROM user_keys WHERE sub = :sub", {"sub": sub}
+        ).to_list()
+        if not rows or not rows[0]["k_user_check"]:
+            return None
+        return deserialize_sealed(bytes(rows[0]["k_user_check"]))
+
+    def set_k_user_check(self, sub: str, sealed: SealedCredential) -> None:
+        """Store (overwrite) the passphrase check blob for ``sub``."""
+        with self._client.session():
+            self._client.execute(
+                "UPDATE user_keys SET k_user_check = :check WHERE sub = :sub",
+                {"sub": sub, "check": serialize_sealed(sealed)},
+                raise_error=True,
+            )
+
+    def verify_k_user(self, sub: str, k_user: bytes) -> bool:
+        """Verify ``k_user`` against the stored check blob.
+
+        If no check blob exists yet (first save), seed it from ``k_user`` and
+        return ``True``.  Otherwise return whether the blob opens.
+        """
+        stored = self.get_k_user_check(sub)
+        if stored is None:
+            self.set_k_user_check(
+                sub,
+                seal_check_blob(k_user=k_user, keyring=self._keyring, sub=sub),
+            )
+            return True
+        return open_check_blob(stored, k_user=k_user, keyring=self._keyring, sub=sub)
+
+    def insert_connection_user_v2(
+        self,
+        *,
+        pt_id: int,
+        user_name: str,
+        password: str,
+        k_user: bytes,
+        description: str = "",
+        key_version: Optional[int] = None,
+    ) -> int:
+        """Insert a database user sealed with the split-key (v2) envelope.
+
+        The envelope binds ``cred_id`` in its AAD, so the row is inserted first
+        and its ciphertext written in a second statement inside the same
+        transaction.
+        """
+        self._require_v2()
+        profile = self.get_connection(pt_id)
+        if profile is None:
+            raise ValueError(f"No connection profile with id {pt_id}")
+        version = self._keyring.active_version if key_version is None else key_version
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO connection_users "
+                "(pt_id, user_name, masked_credentials, description, "
+                " cred_key_version, ciphertext) "
+                "VALUES (:pt_id, :user_name, :masked_credentials, :description, "
+                "        :version, :empty)",
+                {
+                    "pt_id": pt_id,
+                    "user_name": user_name,
+                    "masked_credentials": b"",
+                    "description": description,
+                    "version": version,
+                    "empty": b"",
+                },
+                raise_error=True,
+            )
+            user_id = int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
+            sealed = seal_credential(
+                plaintext=password.encode("utf-8"),
+                k_user=k_user,
+                keyring=self._keyring,
+                aad=self._insert_aad(
+                    profile=profile,
+                    user_id=user_id,
+                    user_name=user_name,
+                    key_version=version,
+                ),
+                key_version=version,
+            )
+            self._client.execute(
+                "UPDATE connection_users SET hkdf_salt = :s, aes_nonce = :n, "
+                "ciphertext = :c WHERE id = :id",
+                {
+                    "s": sealed.hkdf_salt,
+                    "n": sealed.aes_nonce,
+                    "c": sealed.ciphertext,
+                    "id": user_id,
+                },
+                raise_error=True,
+            )
+            return user_id
+
+    def update_connection_user_v2(
+        self,
+        user_id: int,
+        *,
+        user_name: str,
+        password: str,
+        k_user: bytes,
+        description: str = "",
+        key_version: Optional[int] = None,
+    ) -> None:
+        """Re-seal an existing database user with a fresh v2 envelope."""
+        self._require_v2()
+        profile = self.get_connection_user_profile(user_id)
+        if profile is None:
+            raise ValueError(f"No database user with id {user_id}")
+        version = self._keyring.active_version if key_version is None else key_version
+        sealed = seal_credential(
+            plaintext=password.encode("utf-8"),
+            k_user=k_user,
+            keyring=self._keyring,
+            aad=self._insert_aad(
+                profile=profile,
+                user_id=user_id,
+                user_name=user_name,
+                key_version=version,
+            ),
+            key_version=version,
+        )
+        with self._client.session():
+            self._client.execute(
+                "UPDATE connection_users SET user_name = :user_name, "
+                "masked_credentials = :empty, cred_key_version = :version, "
+                "hkdf_salt = :s, aes_nonce = :n, ciphertext = :c, "
+                "description = :description WHERE id = :id",
+                {
+                    "id": user_id,
+                    "user_name": user_name,
+                    "empty": b"",
+                    "version": version,
+                    "s": sealed.hkdf_salt,
+                    "n": sealed.aes_nonce,
+                    "c": sealed.ciphertext,
+                    "description": description,
+                },
+                raise_error=True,
+            )
+
+    def get_connection_user_profile(self, user_id: int) -> Optional[dict]:
+        """Return a credential row joined with its profile's context fields."""
+        rows = self._client.query(
+            "SELECT u.id AS user_id, u.pt_id, u.user_name, c.sub, c.db_name, "
+            "       c.db_type, c.endpoint, c.port "
+            "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
+            "WHERE u.id = :id",
+            {"id": user_id},
+        ).to_list()
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _insert_aad(
+        *, profile: dict, user_id: int, user_name: str, key_version: int
+    ) -> bytes:
+        """Build the AAD for a write, from the profile context + the row id."""
+        return build_aad(
+            sub=profile["sub"],
+            cred_id=user_id,
+            key_version=key_version,
+            db_type=profile["db_type"],
+            endpoint=profile["endpoint"],
+            port=profile["port"],
+            db_name=profile["db_name"],
+            user_name=user_name,
+        )
+
+    def update_connection(
+        self,
+        db_id: int,
+        *,
+        db_name: str,
+        db_type: str,
+        endpoint: str,
+        port: int,
+        description: str = "",
+    ) -> None:
+        """Update an existing connection profile in place."""
+        with self._client.session():
+            self._client.execute(
+                "UPDATE connections SET db_name = :db_name, db_type = :db_type, "
+                "endpoint = :endpoint, port = :port, description = :description "
+                "WHERE id = :id",
+                {
+                    "id": db_id,
+                    "db_name": db_name,
+                    "db_type": db_type,
+                    "endpoint": endpoint,
+                    "port": port,
+                    "description": description,
+                },
+                raise_error=True,
+            )
+
+    def delete_connection(self, db_id: int) -> None:
+        """Delete a connection profile; its users cascade via the FK."""
+        with self._client.session():
+            self._client.execute(
+                "DELETE FROM connections WHERE id = :id",
+                {"id": db_id},
+                raise_error=True,
+            )
+
+    def update_connection_user(
+        self,
+        user_id: int,
+        *,
+        user_name: str,
+        password: Optional[str] = None,
+        description: str = "",
+    ) -> None:
+        """Update a database user. ``password`` is left untouched when ``None``."""
+        params: dict[str, Any] = {
+            "id": user_id,
+            "user_name": user_name,
+            "description": description,
+        }
+        if password is None:
+            sql = (
+                "UPDATE connection_users SET user_name = :user_name, "
+                "description = :description WHERE id = :id"
+            )
+        else:
+            sql = (
+                "UPDATE connection_users SET user_name = :user_name, "
+                "masked_credentials = :masked_credentials, "
+                "description = :description WHERE id = :id"
+            )
+            params["masked_credentials"] = self._cipher.encrypt(password)
+        with self._client.session():
+            self._client.execute(sql, params, raise_error=True)
+
+    def delete_connection_user(self, user_id: int) -> None:
+        """Delete a database user (credential) row."""
+        with self._client.session():
+            self._client.execute(
+                "DELETE FROM connection_users WHERE id = :id",
+                {"id": user_id},
+                raise_error=True,
+            )

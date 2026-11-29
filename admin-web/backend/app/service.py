@@ -11,6 +11,7 @@ import logging
 from typing import Any
 
 from pytidb import TiDBClient
+from pytidb.ext.mcp.crypto import keyring_from_env
 from pytidb.ext.mcp.store import CredentialCipher, MetaStore, connect_meta_client
 
 log = logging.getLogger("mcp_admin.service")
@@ -33,10 +34,31 @@ class AdminService:
 
     def __init__(self) -> None:
         self._client = connect_meta_client()
-        self._meta = MetaStore(self._client, CredentialCipher())
+        self._meta = MetaStore(self._client, CredentialCipher(), keyring_from_env())
 
     def close(self) -> None:
         self._client.disconnect()
+
+    def argon2_salt(self, sub: str) -> bytes:
+        """Return (create on first use) the caller's per-``sub`` Argon2id salt.
+
+        The SPA fetches this to derive ``K_user`` in the browser; the salt is
+        not secret but must be stable per user.
+        """
+        return self._meta.get_or_create_argon2_salt(sub)
+
+    def verify_passphrase(self, sub: str, k_user: bytes) -> bool:
+        """Check whether ``k_user`` matches the caller's stored passphrase.
+
+        On first use the check blob is seeded from ``k_user`` (returns True);
+        subsequent calls compare against the stored blob.  A wrong passphrase
+        (or a missing server key) returns ``False``.
+        """
+        try:
+            return self._meta.verify_k_user(sub, k_user)
+        except Exception as exc:  # noqa: BLE001 - never leak crypto internals
+            log.warning("passphrase verification failed: %s", exc)
+            return False
 
     # -- ownership helpers ---------------------------------------------------
 
@@ -109,6 +131,7 @@ class AdminService:
         user_name: str,
         password: str,
         user_description: str,
+        k_user: bytes,
     ) -> dict[str, Any]:
         # Verify before persisting: never store unreachable credentials.
         self.test_connection(
@@ -126,10 +149,11 @@ class AdminService:
             port=port,
             description=description,
         )
-        self._meta.insert_connection_user(
+        self._meta.insert_connection_user_v2(
             pt_id=db_id,
             user_name=user_name,
             password=password,
+            k_user=k_user,
             description=user_description,
         )
         return self._owned_connection(sub, db_id)
@@ -174,6 +198,7 @@ class AdminService:
         user_name: str,
         password: str,
         description: str,
+        k_user: bytes,
     ) -> dict[str, Any]:
         profile = self._owned_connection(sub, db_id)
         self.test_connection(
@@ -183,10 +208,11 @@ class AdminService:
             password=password,
             db_name=profile["db_name"],
         )
-        user_id = self._meta.insert_connection_user(
+        user_id = self._meta.insert_connection_user_v2(
             pt_id=db_id,
             user_name=user_name,
             password=password,
+            k_user=k_user,
             description=description,
         )
         user = self._meta.get_connection_user(user_id)
@@ -201,6 +227,7 @@ class AdminService:
         user_name: str | None,
         password: str | None,
         description: str | None,
+        k_user: bytes | None,
     ) -> dict[str, Any]:
         profile, user = self._owned_user(sub, user_id)
         new_name = user_name or user["user_name"]
@@ -209,6 +236,10 @@ class AdminService:
         )
         new_password = password or None
         if new_password:
+            if k_user is None:
+                raise ForbiddenError(
+                    "A master passphrase is required to update a credential"
+                )
             self.test_connection(
                 endpoint=profile["endpoint"],
                 port=profile["port"],
@@ -216,12 +247,20 @@ class AdminService:
                 password=new_password,
                 db_name=profile["db_name"],
             )
-        self._meta.update_connection_user(
-            user_id,
-            user_name=new_name,
-            password=new_password,
-            description=new_description,
-        )
+            self._meta.update_connection_user_v2(
+                user_id,
+                user_name=new_name,
+                password=new_password,
+                k_user=k_user,
+                description=new_description,
+            )
+        else:
+            self._meta.update_connection_user(
+                user_id,
+                user_name=new_name,
+                password=None,
+                description=new_description,
+            )
         updated = self._meta.get_connection_user(user_id)
         assert updated is not None
         return self._masked(updated)

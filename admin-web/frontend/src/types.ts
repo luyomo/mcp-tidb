@@ -28,18 +28,24 @@ export interface ConnectionCreatePayload extends ConnectionPayload {
   user_name: string
   password: string
   user_description: string
+  /** base64-encoded `K_user`, derived from the master passphrase in the browser. */
+  k_user: string
 }
 
 export interface ConnectionUserPayload {
   user_name: string
   password: string
   description: string
+  /** base64-encoded `K_user`, derived from the master passphrase in the browser. */
+  k_user: string
 }
 
 export interface ConnectionUserUpdatePayload {
   user_name?: string
   password?: string
   description?: string
+  /** Required only when `password` is set. */
+  k_user?: string
 }
 
 export interface ConnectionTestPayload {
@@ -55,4 +61,8 @@ export interface ConnectionTestResult {
   ok: boolean
   message: string
   server_version: string | null
+}
+
+export interface PassphraseVerifyResult {
+  ok: boolean
 }

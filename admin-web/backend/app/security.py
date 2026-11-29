@@ -8,11 +8,16 @@ from typing import Any
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from .config import Settings
+
 log = logging.getLogger("mcp_admin.security")
 
 _bearer = HTTPBearer(auto_error=False)
 
 _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
+
+#: Machine-readable code the SPA uses to trigger a Keycloak step-up.
+MFA_REQUIRED_CODE = "mfa_required"
 
 
 def get_claims(
@@ -37,8 +42,8 @@ def get_claims(
         )
 
 
-def get_subject(claims: dict[str, Any] = Depends(get_claims)) -> str:
-    """Return the stable owner id (``sub`` claim) of the authenticated caller."""
+def subject_from_claims(claims: dict[str, Any]) -> str:
+    """Return the stable owner id (``sub`` claim), or raise 401."""
     subject = claims.get("sub")
     if not subject:
         raise HTTPException(
@@ -47,3 +52,49 @@ def get_subject(claims: dict[str, Any] = Depends(get_claims)) -> str:
             headers=_UNAUTHORIZED,
         )
     return str(subject)
+
+
+def get_subject(claims: dict[str, Any] = Depends(get_claims)) -> str:
+    """Return the stable owner id (``sub`` claim) of the authenticated caller."""
+    return subject_from_claims(claims)
+
+
+def token_satisfies_mfa(claims: dict[str, Any], settings: Settings) -> bool:
+    """Whether the token carries a second-factor assertion.
+
+    MFA is enforced at login (every login requires OTP), so a token is
+    considered MFA-satisfied when its ``amr`` claim lists a configured method
+    (e.g. ``["pwd", "otp"]`` or ``["google", "otp"]``).
+    """
+    amr = claims.get("amr") or []
+    if isinstance(amr, str):
+        amr = [amr]
+    return any(str(method) in settings.mfa_amr for method in amr)
+
+
+def _mfa_challenge(settings: Settings) -> dict[str, str]:
+    """``WWW-Authenticate`` header for a missing-MFA response."""
+    return {"WWW-Authenticate": 'Bearer error="insufficient_user_authentication"'}
+
+
+def require_mfa(request: Request, claims: dict[str, Any]) -> None:
+    """Raise 403 unless the caller presented an MFA-elevated token."""
+    settings: Settings = request.app.state.settings
+    if not settings.require_mfa or token_satisfies_mfa(claims, settings):
+        return
+    raise HTTPException(
+        status.HTTP_403_FORBIDDEN,
+        detail={
+            "code": MFA_REQUIRED_CODE,
+            "message": "Multi-factor authentication is required to save credentials",
+        },
+        headers=_mfa_challenge(settings),
+    )
+
+
+def get_subject_mfa(
+    request: Request, claims: dict[str, Any] = Depends(get_claims)
+) -> str:
+    """Like :func:`get_subject`, but also require an MFA-elevated token."""
+    require_mfa(request, claims)
+    return subject_from_claims(claims)

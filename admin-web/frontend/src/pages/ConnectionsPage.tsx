@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { api, ApiError } from '../api/client'
+import { useMfaVerified } from '../auth/mfa'
 import {
   ConnectionForm,
   connectionToForm,
@@ -8,6 +9,7 @@ import {
   type ConnectionFormState,
 } from '../components/ConnectionForm'
 import { UserPanel } from '../components/UserPanel'
+import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
 
 type Mode = 'idle' | 'create' | 'edit'
@@ -15,6 +17,7 @@ type Mode = 'idle' | 'create' | 'edit'
 export function ConnectionsPage() {
   const { user, signinRedirect, signoutRedirect } = useAuth()
   const token = user?.access_token ?? ''
+  const mfaVerified = useMfaVerified()
 
   const [connections, setConnections] = useState<Connection[]>([])
   const [mode, setMode] = useState<Mode>('idle')
@@ -109,6 +112,19 @@ export function ConnectionsPage() {
     setError(null)
     try {
       if (mode === 'create') {
+        if (form.passphrase !== form.passphraseConfirm) {
+          setError('Passphrases do not match.')
+          return
+        }
+        const { argon2_salt } = await api.argon2Salt(token)
+        const k_user = await deriveKUser(form.passphrase, argon2_salt)
+        const { ok } = await api.verifyPassphrase(token, k_user)
+        if (!ok) {
+          setError(
+            'Incorrect master passphrase. Verify it against your previously saved passphrase.',
+          )
+          return
+        }
         const created = await api.createConnection(token, {
           db_name: form.db_name,
           db_type: form.db_type,
@@ -118,6 +134,7 @@ export function ConnectionsPage() {
           user_name: form.user_name,
           password: form.password,
           user_description: form.user_description,
+          k_user,
         })
         await load()
         setMode('edit')
@@ -173,6 +190,11 @@ export function ConnectionsPage() {
       <header className="topbar">
         <div className="brand">MCP Admin</div>
         <div className="spacer" />
+        {mfaVerified ? (
+          <span className="muted small">MFA verified</span>
+        ) : (
+          <span className="muted small">MFA not detected</span>
+        )}
         <span className="muted">{user?.profile.sub}</span>
         <button onClick={() => void signoutRedirect()}>Sign out</button>
       </header>

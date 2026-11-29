@@ -9,6 +9,8 @@ export interface ConnectionFormState {
   user_name: string
   password: string
   user_description: string
+  passphrase: string
+  passphraseConfirm: string
 }
 
 export const emptyForm: ConnectionFormState = {
@@ -20,6 +22,8 @@ export const emptyForm: ConnectionFormState = {
   user_name: '',
   password: '',
   user_description: '',
+  passphrase: '',
+  passphraseConfirm: '',
 }
 
 export function connectionToForm(connection: Connection): ConnectionFormState {
@@ -32,6 +36,8 @@ export function connectionToForm(connection: Connection): ConnectionFormState {
     user_name: '',
     password: '',
     user_description: '',
+    passphrase: '',
+    passphraseConfirm: '',
   }
 }
 
@@ -60,6 +66,11 @@ export function ConnectionForm({
     key: K,
     next: ConnectionFormState[K],
   ) => onChange({ ...value, [key]: next })
+
+  const passphraseMismatch =
+    mode === 'create' &&
+    value.passphrase.length > 0 &&
+    value.passphrase !== value.passphraseConfirm
 
   return (
     <form
@@ -144,6 +155,35 @@ export function ConnectionForm({
               onChange={(e) => set('user_description', e.target.value)}
             />
           </label>
+          <label>
+            Master passphrase
+            <input
+              type="password"
+              value={value.passphrase}
+              onChange={(e) => set('passphrase', e.target.value)}
+              required
+              title="One passphrase protects all your DB credentials. Remember it — it cannot be recovered."
+            />
+          </label>
+          <label>
+            Confirm passphrase
+            <input
+              type="password"
+              value={value.passphraseConfirm}
+              onChange={(e) => set('passphraseConfirm', e.target.value)}
+              required
+            />
+          </label>
+          {value.passphraseConfirm &&
+            value.passphrase !== value.passphraseConfirm && (
+              <p className="error">Passphrases do not match.</p>
+            )}
+          <p className="muted small">
+            One passphrase protects all your DB credentials. It is used to
+            derive an encryption key in your browser and is never sent to the
+            server. <strong>If you forget it, stored credentials cannot be
+            recovered.</strong>
+          </p>
         </fieldset>
       )}
 
@@ -164,7 +204,7 @@ export function ConnectionForm({
         <button type="button" onClick={onCancel} disabled={busy}>
           Cancel
         </button>
-        <button className="primary" type="submit" disabled={busy}>
+        <button className="primary" type="submit" disabled={busy || passphraseMismatch}>
           {busy ? 'Saving…' : mode === 'create' ? 'Create' : 'Save'}
         </button>
       </div>

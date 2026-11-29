@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 from mcp.server.mcpserver import MCPServer, Context
+from mcp.server.mcpserver.exceptions import ToolError
 from dataclasses import dataclass
 
 from pydantic import MySQLDsn
@@ -271,9 +272,13 @@ Workflow:
   Call `list_db_info` to list the connection profiles you own. Each profile has an `id`.
 - Call `list_db_users(db_id=<id>)` to list the database users of a profile. Each user has an
   `id` that is the `user_id` used by every database operation below.
+- Call `use_connection(user_id=<id>)` once to select the database user for the session. After
+  that you can omit `user_id` on the database operations below; they default to the selected
+  connection. You can also pass `db_id` to `use_connection` to select a profile's first user.
 - Every database operation (db_query / db_execute / show_databases / show_tables /
-  switch_database / db_create_user / db_remove_user) requires this `user_id`; the operation
-  opens a connection using that user's profile and credentials.
+  switch_database / db_create_user / db_remove_user) accepts an optional `user_id`; when it is
+  omitted the session-selected connection is used. The operation opens a connection using that
+  user's profile and credentials.
 
 Notice:
 - use TiDB instead of MySQL syntax for sql statements
@@ -310,6 +315,84 @@ via the `<db_name>.<table_name>` syntax.
 
 # Tools
 
+#: Key under which `use_connection` stores the session-selected database user id in
+#: the connection's scratch state.  The state lives for the lifetime of the
+#: transport connection, so later tool calls on the same connection reuse it.
+SESSION_USER_ID_KEY = "yomo_mcp_user_id"
+
+
+def _session_state(ctx: Context) -> dict:
+    """Per-connection scratch state that persists across requests on this connection.
+
+    The SDK stores it on ``Connection.state``; ``Context`` exposes no public
+    ``connection`` accessor, so reach it through the underlying session.
+    """
+    connection = getattr(ctx.request_context.session, "_connection", None)
+    if connection is None:
+        raise ToolError("Session state is unavailable on this transport.")
+    return connection.state
+
+
+def _selected_user_id(ctx: Context) -> Optional[int]:
+    """Return the database user id selected via `use_connection`, if any."""
+    return _session_state(ctx).get(SESSION_USER_ID_KEY)
+
+
+def _resolve_user_id(ctx: Context, user_id: Optional[int]) -> int:
+    """Return `user_id`, falling back to the session selection from `use_connection`."""
+    if user_id is None:
+        user_id = _selected_user_id(ctx)
+    if user_id is None:
+        raise ToolError(
+            "No connection selected. Call `use_connection(user_id=...)` first, "
+            "or pass `user_id` explicitly."
+        )
+    return user_id
+
+
+@mcp.tool(
+    description="""
+    Select the database connection to use for the rest of this session (read-only).
+
+    After calling this, you can omit `user_id` on the database operation tools
+    (show_databases / show_tables / db_query / db_execute / switch_database /
+    db_create_user / db_remove_user); they default to the selected connection.
+
+    Pass either:
+    - `user_id`: a database user `id` returned by `list_db_users`, or
+    - `db_id`: a connection profile `id` returned by `list_db_info`; the profile's
+      first database user is selected.
+
+    Returns the selected connection info.
+    """
+)
+@mcp_auth.require_permissions(mcp_auth.READ)
+def use_connection(
+    ctx: Context,
+    user_id: Optional[int] = None,
+    db_id: Optional[int] = None,
+) -> dict:
+    meta: MetaStore = ctx.request_context.lifespan_context.meta
+    if user_id is None and db_id is not None:
+        users = meta.list_connection_users(db_id)
+        if not users:
+            raise ToolError(f"No database users found for connection {db_id}.")
+        user_id = users[0]["id"]
+    if user_id is None:
+        raise ToolError("Provide `user_id` or `db_id` to select a connection.")
+    try:
+        target = meta.resolve(user_id)
+    except Exception as e:
+        raise ToolError(f"Could not resolve database user {user_id}: {e}")
+    _session_state(ctx)[SESSION_USER_ID_KEY] = user_id
+    return {
+        "user_id": user_id,
+        "db_name": target.db_name,
+        "db_type": target.db_type,
+        "endpoint": target.endpoint,
+        "port": target.port,
+    }
+
 
 @mcp.tool(
     description="""
@@ -324,9 +407,7 @@ def list_db_info(ctx: Context, sub: Optional[str] = None) -> list[dict]:
     meta = ctx.request_context.lifespan_context.meta
     subject = sub or mcp_auth.current_subject()
     if not subject:
-        raise RuntimeError(
-            "No authenticated subject available; pass `sub` explicitly."
-        )
+        raise RuntimeError("No authenticated subject available; pass `sub` explicitly.")
     try:
         return meta.list_connections(subject)
     except Exception as e:
@@ -340,11 +421,25 @@ def list_db_info(ctx: Context, sub: Optional[str] = None) -> list[dict]:
 
     `db_id` is the `id` returned by `list_db_info`. Use the returned `id` as the
     `user_id` required by the other database operation tools.
+
+    `db_id` is optional; when omitted the profile of the connection selected with
+    `use_connection` is used.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def list_db_users(ctx: Context, db_id: int) -> list[dict]:
-    meta = ctx.request_context.lifespan_context.meta
+def list_db_users(ctx: Context, db_id: Optional[int] = None) -> list[dict]:
+    meta: MetaStore = ctx.request_context.lifespan_context.meta
+    if db_id is None:
+        user_id = _selected_user_id(ctx)
+        if user_id is None:
+            raise ToolError(
+                "Provide `db_id`, or call `use_connection(...)` to select a "
+                "connection first."
+            )
+        user = meta.get_connection_user(user_id)
+        if user is None:
+            raise ToolError(f"Could not resolve database user {user_id}.")
+        db_id = user["pt_id"]
     try:
         return meta.list_connection_users(db_id)
     except Exception as e:
@@ -353,10 +448,16 @@ def list_db_users(ctx: Context, db_id: int) -> list[dict]:
 
 
 @mcp.tool(
-    description="Show all databases reachable via the given database user (`user_id`)."
+    description="""
+    Show all databases reachable via the given database user.
+
+    `user_id` is optional; when omitted the connection selected with
+    `use_connection` is used.
+    """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def show_databases(ctx: Context, user_id: int) -> list[dict]:
+def show_databases(ctx: Context, user_id: Optional[int] = None) -> list[dict]:
+    user_id = _resolve_user_id(ctx, user_id)
     tidb = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         return tidb.show_databases()
@@ -367,7 +468,10 @@ def show_databases(ctx: Context, user_id: int) -> list[dict]:
 
 @mcp.tool(
     description="""
-    Switch to a specific database for the given database user (`user_id`).
+    Switch to a specific database for the given database user.
+
+    `user_id` is optional; when omitted the connection selected with
+    `use_connection` is used.
 
     Note:
     - The user has already specified the database in the configuration, so you don't need to switch
@@ -375,7 +479,8 @@ def show_databases(ctx: Context, user_id: int) -> list[dict]:
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def switch_database(ctx: Context, user_id: int, db_name: str) -> None:
+def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -> None:
+    user_id = _resolve_user_id(ctx, user_id)
     registry: ConnectionRegistry = ctx.request_context.lifespan_context.registry
     try:
         registry.switch_database(user_id, db_name)
@@ -384,9 +489,17 @@ def switch_database(ctx: Context, user_id: int, db_name: str) -> None:
         raise e
 
 
-@mcp.tool(description="Show all tables in the database of the given database user.")
+@mcp.tool(
+    description="""
+    Show all tables in the database of the given database user.
+
+    `user_id` is optional; when omitted the connection selected with
+    `use_connection` is used.
+    """
+)
 @mcp_auth.require_permissions(mcp_auth.READ)
-def show_tables(ctx: Context, user_id: int) -> list[str]:
+def show_tables(ctx: Context, user_id: Optional[int] = None) -> list[str]:
+    user_id = _resolve_user_id(ctx, user_id)
     tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         return tidb.show_tables()
@@ -400,16 +513,20 @@ def show_tables(ctx: Context, user_id: int) -> list[str]:
     Query data from TiDB database via SQL, best practices:
     - using LIMIT for SELECT statements to avoid too many rows returned
     - using db_query to execute SELECT / SHOW / DESCRIBE / EXPLAIN ... read-only statements
-    - `user_id` selects the connection profile + credentials to run the query with
+    - `user_id` (optional) selects the connection profile + credentials to run the query with;
+      it defaults to the connection selected with `use_connection`
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def db_query(ctx: Context, user_id: int, sql_stmt: str) -> list[dict]:
+def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list[dict]:
+    user_id = _resolve_user_id(ctx, user_id)
     tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         return tidb.query(sql_stmt)
     except Exception as e:
-        log.error(f"Failed to execute query sql for user {user_id}: {sql_stmt}, error: {e}")
+        log.error(
+            f"Failed to execute query sql for user {user_id}: {sql_stmt}, error: {e}"
+        )
         raise e
 
 
@@ -419,11 +536,13 @@ def db_query(ctx: Context, user_id: int, sql_stmt: str) -> list[dict]:
     - sql_stmts can be a sql statement string or a array of sql statement strings
     - using db_execute to execute INSERT / UPDATE / DELETE / CREATE / DROP ... statements
     - the sql statements will be executed in the same transaction
-    - `user_id` selects the connection profile + credentials to run the statements with
+    - `user_id` (optional) selects the connection profile + credentials to run the statements with;
+      it defaults to the connection selected with `use_connection`
     """
 )
 @mcp_auth.require_permissions(mcp_auth.WRITE, mcp_auth.ADMIN)
-def db_execute(ctx: Context, user_id: int, sql_stmts) -> list[dict]:
+def db_execute(ctx: Context, sql_stmts, user_id: Optional[int] = None) -> list[dict]:
+    user_id = _resolve_user_id(ctx, user_id)
     tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         results = tidb.execute(sql_stmts)
@@ -438,10 +557,16 @@ def db_execute(ctx: Context, user_id: int, sql_stmts) -> list[dict]:
 @mcp.tool(
     description="""
     Create a new database user, will return the username with prefix
+
+    `user_id` is optional; when omitted the connection selected with
+    `use_connection` is used.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.ADMIN)
-def db_create_user(ctx: Context, user_id: int, username: str, password: str) -> str:
+def db_create_user(
+    ctx: Context, username: str, password: str, user_id: Optional[int] = None
+) -> str:
+    user_id = _resolve_user_id(ctx, user_id)
     tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         fullname = tidb.create_user(username, password)
@@ -454,10 +579,14 @@ def db_create_user(ctx: Context, user_id: int, username: str, password: str) -> 
 @mcp.tool(
     description="""
     Remove a database user in TiDB cluster.
+
+    `user_id` is optional; when omitted the connection selected with
+    `use_connection` is used.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.ADMIN)
-def db_remove_user(ctx: Context, user_id: int, username: str):
+def db_remove_user(ctx: Context, username: str, user_id: Optional[int] = None):
+    user_id = _resolve_user_id(ctx, user_id)
     tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
     try:
         tidb.remove_user(username)

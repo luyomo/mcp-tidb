@@ -16,6 +16,11 @@ class ConnectionBase(BaseModel):
 class ConnectionCreate(ConnectionBase):
     user_name: str = Field(..., description="Database user used to reach the target")
     password: str = Field(..., description="Password for `user_name`")
+    k_user: str = Field(
+        ...,
+        description="base64-encoded K_user, derived client-side from the master "
+        "passphrase via Argon2id",
+    )
     user_description: str = Field("", description="Description for the credential")
 
 
@@ -31,6 +36,7 @@ class ConnectionOut(ConnectionBase):
 class ConnectionUserCreate(BaseModel):
     user_name: str
     password: str
+    k_user: str = Field(..., description="base64-encoded K_user derived client-side")
     description: str = ""
 
 
@@ -39,6 +45,9 @@ class ConnectionUserUpdate(BaseModel):
 
     user_name: str | None = None
     password: str | None = None
+    k_user: str | None = Field(
+        None, description="Required when ``password`` is set: base64 K_user"
+    )
     description: str | None = None
 
 
@@ -48,6 +57,24 @@ class ConnectionUserOut(BaseModel):
     user_name: str
     description: str | None = ""
     masked_credentials: str = "****"
+
+
+class Argon2SaltOut(BaseModel):
+    """Per-user Argon2id salt used to derive ``K_user`` in the browser."""
+
+    argon2_salt: str
+
+
+class PassphraseVerify(BaseModel):
+    """``K_user`` to verify against the stored passphrase check blob."""
+
+    k_user: str = Field(
+        ..., description="base64-encoded K_user derived client-side from the passphrase"
+    )
+
+
+class PassphraseVerifyOut(BaseModel):
+    ok: bool
 
 
 class ConnectionTestRequest(ConnectionBase):
