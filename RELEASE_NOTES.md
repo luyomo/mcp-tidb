@@ -1,0 +1,161 @@
+# yomo MCP server — Release Notes
+
+**Release:** `main` branch (unreleased — no tag yet; the code is still being stabilized)
+**Repository:** https://github.com/luyomo/mcp-tidb
+**Date:** 2026-12-02
+**Covers:** everything after the previous upstream tag `v0.0.14` (the whole `yomo` MCP server line of work)
+
+---
+
+## Highlights
+
+This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yomo` MCP server**:
+
+- An MCP server (SSE + stdio) exposed as the `yomo-mcp-server` console script, containerized with a `Dockerfile` and `docker-compose.yml`.
+- **OAuth 2.0 resource-server authentication** (RFC 9728) backed by Keycloak — clients discover the realm from the server's `401` challenge and run the login themselves.
+- A **per-user connection registry**: each user owns connection profiles and database users, scoped by the OIDC `sub` claim.
+- **Split-key credential protection** (Argon2id + HKDF-SHA256 + AES-256-GCM) with a per-user master passphrase.
+- An **admin web portal** (`admin-web/`) for registering connections, with a FastAPI backend and a React (OIDC + PKCE) SPA.
+- Client-side **login tooling** for clients without native remote-MCP OAuth: a device-code login helper and a stdio ↔ SSE bridge.
+
+---
+
+## What's new
+
+### yomo MCP server
+
+- Migrated the server from FastMCP to `MCPServer` and bumped the `mcp` dependency to 2.x ([1ca88ac](file:///home/ubuntu/workspace/tidb-mcp/pytidb/ext/mcp/server.py)).
+- Added the `yomo-mcp-server` CLI with `--transport {stdio,sse}`, `--host`, `--port`.
+- Added `Dockerfile` and `docker-compose.yml` for running the SSE server.
+- Renamed the server/tooling to **yomo MCP**.
+
+### Authentication & authorization
+
+- The SSE transport can run as an **OAuth 2.0 resource server** (RFC 9728). Set `YOMO_MCP_RESOURCE_URL` to enable it; unauthenticated requests get `401` + a `WWW-Authenticate` header pointing at the protected-resource metadata, so OAuth-capable clients start the PKCE flow automatically.
+- Access tokens are verified against a Keycloak realm (`iss` / `aud` / scopes).
+- **Per-tool permissions** via OAuth scopes and Keycloak roles: reads (`show_databases`, `switch_database`, `show_tables`, `db_query`) require `tidb-mcp:read`; `db_execute` requires `tidb-mcp:write`/`tidb-mcp:admin`; `db_create_user`/`db_remove_user` require `tidb-mcp:admin`.
+
+### Per-user connection registry
+
+- Connection profiles and database users are scoped to the OIDC `sub`, giving multi-user isolation.
+- 10 tools are exposed (see [Tools](#tools-exposed)); every database operation accepts an optional `user_id` and defaults to the connection selected with `use_connection`.
+
+### Credential protection (split-key envelope)
+
+- Credentials are sealed with **Argon2id + HKDF-SHA256 + AES-256-GCM**; the AES-GCM AAD binds `sub`, `cred_id`, key version, endpoint, port and user name.
+- The **master passphrase** is tied to the user's OIDC `sub`; one passphrase protects all of that user's credentials.
+- Passphrase verification uses a **sealed marker blob** (`MCP-PASS-CHECK-v1`) in the `user_keys.k_user_check` column, requiring both the client-derived `K_user` and the server-side `K_server`.
+- Legacy (v1) and split-key (v2) credentials are both readable (dual-read).
+
+### Admin web portal
+
+- New `admin-web/` app: a FastAPI backend plus a React/TypeScript SPA (Authorization Code + PKCE via `auth.tidbkit.com`) for managing connections and credentials.
+
+### Client login tooling (for clients without native OAuth)
+
+- `scripts/device_code_login.py` — OAuth 2.0 Device Authorization Grant (RFC 8628) helper, stdlib-only, for headless/remote hosts where a localhost redirect is unreachable. Caches tokens (chmod 600) and refreshes them without a browser.
+- `scripts/sse_bridge.py` — a **stdio ↔ SSE bridge** so a client that only launches a local process can talk to the remote, OAuth-protected SSE server. It manages token refresh and, when the refresh token expires, writes the pending approval URL to `~/.yomo-mcp/login-url.txt`.
+- See [scripts/README-sse-bridge.md](file:///home/ubuntu/workspace/tidb-mcp/scripts/README-sse-bridge.md) for the full setup guide.
+
+---
+
+## Get the code
+
+Everything lives in the public repo **https://github.com/luyomo/mcp-tidb** (`main` branch). Clone it, or grab just the two bridge files:
+
+```bash
+mkdir -p ~/.yomo-mcp/bin && cd ~/.yomo-mcp/bin
+curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/sse_bridge.py
+curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/device_code_login.py
+```
+
+> Both files must sit in the **same directory** — `sse_bridge.py` imports `device_code_login.py` from its own folder. `uv run` provisions `httpx`/`httpx-sse` from the scripts' inline metadata, so no virtualenv or `pip install` is needed.
+
+---
+
+## How to connect
+
+Requirements for all clients: network access to `auth.tidbkit.com` and `mcp.tidbkit.com`, the SSE endpoint `https://mcp.tidbkit.com/sse`, and a browser (or a phone) to approve the login.
+
+### 1. Trae — local desktop (PKCE)
+
+On a machine where a browser can reach `localhost`, Trae's built-in remote-MCP connector performs the OAuth **Authorization Code + PKCE** flow directly:
+
+1. In Trae, add an MCP server with transport **SSE** and URL `https://mcp.tidbkit.com/sse`.
+2. Trae opens a browser for the Keycloak login (`auth.tidbkit.com`, realm `mcp`) and completes the PKCE redirect on a localhost callback.
+3. After approval, the 10 `yomo_mcp` tools appear and Trae refreshes the token on its own.
+
+No script is needed for this case.
+
+### 2. Trae — remote / headless host (device-code bridge)
+
+When Trae runs over SSH / in a container, the localhost redirect cannot be reached, so log in with the **device-code script** and proxy SSE through the stdio bridge.
+
+One-time login (approve on any device — a phone is fine):
+
+```bash
+mkdir -p ~/.yomo-mcp
+uv run scripts/device_code_login.py --output ~/.yomo-mcp/tokens.json
+```
+
+Configure Trae (Settings → MCP → add server, transport **stdio**):
+
+```json
+{
+  "mcpServers": {
+    "yomo-test-db": {
+      "command": "uv",
+      "args": ["run", "/home/ubuntu/workspace/tidb-mcp/scripts/sse_bridge.py"]
+    }
+  }
+}
+```
+
+The bridge refreshes the short-lived access token automatically. If the refresh token expires (~30 min idle), the approval URL is written to `~/.yomo-mcp/login-url.txt`:
+
+```bash
+cat ~/.yomo-mcp/login-url.txt
+```
+
+### 3. Claude Code / Cursor / VS Code (native remote-MCP OAuth)
+
+These clients support remote-MCP OAuth, so they discover the Keycloak realm from the server's `401` challenge and run the same **PKCE** flow themselves — no bridge required.
+
+```bash
+# Add the server
+claude mcp add --transport sse yomo-test-db https://mcp.tidbkit.com/sse
+
+# Start the login (opens a browser for the Keycloak PKCE flow)
+claude mcp login yomo-test-db
+
+# Confirm the connection
+claude mcp list
+```
+
+Cursor / VS Code: register `https://mcp.tidbkit.com/sse` as an SSE/remote MCP server and complete the browser login the client prompts for.
+
+---
+
+## Tools exposed
+
+| Tool | Parameters | Purpose |
+| --- | --- | --- |
+| `use_connection` | `user_id`, `db_id` | Select the connection for the session; later tools default to it |
+| `list_db_info` | `sub` | List the connection profiles you own |
+| `list_db_users` | `db_id` | List a profile's database users (`id` = `user_id`) |
+| `show_databases` | `user_id` | List reachable databases |
+| `switch_database` | `db_name`, `user_id` | Switch the current database |
+| `show_tables` | `user_id` | List tables in the user's database |
+| `db_query` | `sql_stmt`, `user_id` | Read-only SQL (SELECT / SHOW / DESCRIBE / EXPLAIN) |
+| `db_execute` | `sql_stmts`, `user_id` | INSERT / UPDATE / DELETE / CREATE / DROP (single transaction) |
+| `db_create_user` | `username`, `password`, `user_id` | Create a database user |
+| `db_remove_user` | `username`, `user_id` | Remove a database user |
+
+---
+
+## Upgrade / operator notes
+
+- Apply the migrations in `docs/ddl/migrations/` (in particular `002_passphrase_check.sql`, which adds the `k_user_check` column) before using master-passphrase verification or re-encrypting credentials.
+- Set identical `K_SERVER_V1` and `ACTIVE_SERVER_KEY_VERSION` on both the admin API and the MCP server; otherwise v2 credentials cannot be decrypted.
+- Keep `YOMO_MCP_CREDENTIAL_KEY` stable across the server and admin app, or stored credentials can no longer be decrypted.
+- `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `sse` only.

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """Keycloak OAuth 2.0 Device Authorization Grant (RFC 8628) helper.
 
 Obtains a Keycloak access token for the yomo MCP SSE server without a browser on
@@ -10,16 +14,16 @@ PKCE is sent on the device request because this realm's client enforces it.
 
 Examples:
     # First login (or re-login): prints the approval URL + code, then the token.
-    python scripts/device_code_login.py --client-id tidb-mcp-trae
+    uv run scripts/device_code_login.py --client-id tidb-mcp-trae
 
     # Cache the tokens so they can be refreshed later without a browser.
-    python scripts/device_code_login.py --output ~/.yomo-mcp/tokens.json
+    uv run scripts/device_code_login.py --output ~/.yomo-mcp/tokens.json
 
     # New access token from a cached refresh token (no browser).
-    python scripts/device_code_login.py --refresh ~/.yomo-mcp/tokens.json
+    uv run scripts/device_code_login.py --refresh ~/.yomo-mcp/tokens.json
 
     # Pipe the access token straight into an env var:
-    TOKEN=$(python scripts/device_code_login.py --client-id tidb-mcp-trae)
+    TOKEN=$(uv run scripts/device_code_login.py --client-id tidb-mcp-trae)
 
 Only the Python standard library is used, so it runs anywhere the MCP client runs.
 The access token is printed on stdout; all human-facing messages go to stderr so
