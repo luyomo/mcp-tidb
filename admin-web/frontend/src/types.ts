@@ -66,3 +66,10 @@ export interface ConnectionTestResult {
 export interface PassphraseVerifyResult {
   ok: boolean
 }
+
+export interface UnlockResult {
+  ok: boolean
+  message: string | null
+  credentials: number | null
+  expires_in: number | null
+}

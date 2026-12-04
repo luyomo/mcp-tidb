@@ -9,6 +9,12 @@ profiles and their credentials, with a live connection test before anything is
 persisted. Credentials are sealed with the same split-key (v2) envelope cipher
 (`K_SERVER_V1` / `ACTIVE_SERVER_KEY_VERSION`) as the MCP server.
 
+It also proxies the MCP server's `/unlock` endpoint: after a restart the MCP
+server holds no DEK in memory, so the SPA sends the client-derived `K_user`
+through `POST /api/unlock` (this backend) to `POST /unlock` (the MCP server),
+replaying the caller's own access token so the browser never talks to the MCP
+origin directly.
+
 ## Layout
 
 ```
@@ -35,6 +41,12 @@ Create a public client (Standard Flow, PKCE) in realm `mcp`:
 | Valid redirect URIs | `https://mcp-admin.tidbkit.com/` and `http://localhost:5173/` |
 | Web origins | `https://mcp-admin.tidbkit.com` and `http://localhost:5173` |
 
+Also assign the **`tidb-mcp:read`** client scope to this client. Its audience
+mapper attaches `aud=https://mcp.tidbkit.com`, which the MCP server's `/unlock`
+endpoint requires. The SPA requests this scope at login
+(`VITE_OIDC_MCP_SCOPE`, default `tidb-mcp:read`) so the same token works for both
+the admin API and the unlock proxy.
+
 ## Backend
 
 ```bash
@@ -48,6 +60,9 @@ Config is read from the environment; the meta-database variables (`TIDB_*`,
 `YOMO_MCP_META_DATABASE`) and the sealing keys (`K_SERVER_V1`,
 `ACTIVE_SERVER_KEY_VERSION`) are shared with the MCP server so both target the
 same registry.
+
+Set `MCP_ADMIN_MCP_SERVER_URL` (e.g. `https://mcp.tidbkit.com`) to enable the
+unlock proxy (`POST /api/unlock`); leaving it empty disables that endpoint.
 
 ### Endpoints
 
@@ -65,6 +80,7 @@ same registry.
 | PUT | `/api/users/{user_id}` | Update a credential |
 | DELETE | `/api/users/{user_id}` | Delete a credential |
 | POST | `/api/connections/test` | Test credentials without saving |
+| POST | `/api/unlock` | Proxy `K_user` to the MCP server's `/unlock` (replays the caller's token) |
 
 ## Frontend
 

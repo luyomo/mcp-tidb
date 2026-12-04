@@ -52,6 +52,9 @@ class Settings:
     audience: str | None
     required_scopes: list[str] = field(default_factory=list)
     cors_origins: list[str] = field(default_factory=list)
+    #: Base URL of the yomo MCP server. When set, the admin API proxies
+    #: credential-unlock requests to ``<mcp_server_url>/unlock``.
+    mcp_server_url: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     #: Whether a credential write (save/rotate a DB password) must carry an
@@ -73,6 +76,7 @@ def load_settings() -> Settings:
         required_scopes=csv(os.getenv("MCP_ADMIN_REQUIRED_SCOPES")),
         cors_origins=csv(os.getenv("MCP_ADMIN_CORS_ORIGINS"))
         or list(DEFAULT_CORS_ORIGINS),
+        mcp_server_url=os.getenv("MCP_ADMIN_MCP_SERVER_URL") or None,
         host=os.getenv("MCP_ADMIN_HOST", "127.0.0.1"),
         port=int(os.getenv("MCP_ADMIN_PORT", "8000")),
         require_mfa=bool_env(os.getenv("MCP_ADMIN_REQUIRE_MFA"), True),

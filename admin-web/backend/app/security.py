@@ -59,6 +59,23 @@ def get_subject(claims: dict[str, Any] = Depends(get_claims)) -> str:
     return subject_from_claims(claims)
 
 
+def get_bearer_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> str:
+    """Return the raw bearer token so it can be forwarded to another service.
+
+    Used by the unlock proxy, which replays the caller's own token against the
+    MCP server's ``/unlock`` endpoint.
+    """
+    if credentials is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer token",
+            headers=_UNAUTHORIZED,
+        )
+    return credentials.credentials
+
+
 def token_satisfies_mfa(claims: dict[str, Any], settings: Settings) -> bool:
     """Whether the token carries a second-factor assertion.
 

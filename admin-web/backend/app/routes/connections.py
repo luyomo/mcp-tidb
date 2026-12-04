@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
+import urllib.error
+import urllib.request
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
@@ -25,11 +28,16 @@ from ..schemas import (
     IdentityOut,
     PassphraseVerify,
     PassphraseVerifyOut,
+    UnlockRequest,
+    UnlockResult,
 )
-from ..security import get_subject, get_subject_mfa
+from ..security import get_bearer_token, get_subject, get_subject_mfa
 from ..service import AdminService, ConnectionTestError
 
 router = APIRouter(prefix="/api", tags=["connections"])
+
+#: Some deployments (Cloudflare WAF) reject the default urllib agent with 403.
+_HTTP_USER_AGENT = "mcp-admin-backend/1.0"
 
 
 def get_service(request: Request) -> AdminService:
@@ -81,6 +89,59 @@ def verify_passphrase(
     """
     ok = service.verify_passphrase(sub, _decode_k_user(payload.k_user))
     return PassphraseVerifyOut(ok=ok)
+
+
+@router.post("/unlock", response_model=UnlockResult)
+def unlock(
+    payload: UnlockRequest,
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    _sub: str = Depends(get_subject_mfa),
+) -> UnlockResult:
+    """Unlock the caller's credentials on the MCP server (proxy).
+
+    Replays the caller's own access token against ``<mcp_server_url>/unlock`` so
+    the browser never has to call the MCP origin directly (no CORS). ``K_user``
+    is passed through unchanged and never stored here.
+    """
+    target = request.app.state.settings.mcp_server_url
+    if not target:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="MCP server URL is not configured (set MCP_ADMIN_MCP_SERVER_URL)",
+        )
+    body = json.dumps({"k_user": payload.k_user}).encode("utf-8")
+    request_ = urllib.request.Request(
+        f"{target.rstrip('/')}/unlock",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": _HTTP_USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request_, timeout=15.0) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(detail).get("error", detail)
+        except ValueError:
+            pass
+        return UnlockResult(
+            ok=False, message=f"MCP server rejected unlock ({exc.code}): {detail}"
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return UnlockResult(ok=False, message=f"Could not reach the MCP server: {exc}")
+    return UnlockResult(
+        ok=bool(data.get("ok")),
+        message="Unlocked" if data.get("ok") else data.get("error"),
+        credentials=data.get("credentials"),
+        expires_in=data.get("expires_in"),
+    )
 
 
 # -- connection test (declared before the /{db_id} routes) -------------------

@@ -96,5 +96,22 @@ class ConnectionTestResult(BaseModel):
     server_version: str | None = None
 
 
+class UnlockRequest(BaseModel):
+    """``K_user`` used to unlock the caller's credentials on the MCP server."""
+
+    k_user: str = Field(
+        ..., description="base64-encoded K_user derived client-side from the passphrase"
+    )
+
+
+class UnlockResult(BaseModel):
+    """Outcome of proxying an unlock to the MCP server."""
+
+    ok: bool
+    message: str | None = None
+    credentials: int | None = None
+    expires_in: int | None = None
+
+
 class IdentityOut(BaseModel):
     sub: str

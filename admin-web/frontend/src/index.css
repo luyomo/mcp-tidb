@@ -204,6 +204,22 @@ a {
   font-family: ui-monospace, monospace;
 }
 
+/* Unlock proxy panel: inline passphrase prompt shown under the topbar. */
+.banner.unlock {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+
+.banner.unlock .text {
+  flex: 0 0 auto;
+}
+
+.banner.unlock .unlock-input {
+  flex: 1;
+  min-width: 180px;
+}
+
 /* ---------- Layout ---------- */
 
 .layout {

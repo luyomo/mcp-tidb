@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_OIDC_REDIRECT_URI?: string
   readonly VITE_OIDC_POST_LOGOUT_REDIRECT_URI?: string
   readonly VITE_OIDC_MFA_AMR?: string
+  readonly VITE_OIDC_MCP_SCOPE?: string
   readonly VITE_API_BASE_URL?: string
 }
 

@@ -8,6 +8,7 @@ import type {
   ConnectionUserPayload,
   ConnectionUserUpdatePayload,
   PassphraseVerifyResult,
+  UnlockResult,
 } from '../types'
 
 // In dev, Vite proxies /api to the backend (see vite.config.ts), so the base
@@ -120,6 +121,12 @@ export const api = {
 
   testSavedConnection: (token: string, id: number, kUser: string) =>
     request<ConnectionTestResult>(token, `/api/connections/${id}/test`, {
+      method: 'POST',
+      body: JSON.stringify({ k_user: kUser }),
+    }),
+
+  unlock: (token: string, kUser: string) =>
+    request<UnlockResult>(token, '/api/unlock', {
       method: 'POST',
       body: JSON.stringify({ k_user: kUser }),
     }),

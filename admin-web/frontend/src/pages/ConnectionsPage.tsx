@@ -10,7 +10,7 @@ import {
 } from '../components/ConnectionForm'
 import { UserPanel } from '../components/UserPanel'
 import { deriveKUser } from '../crypto/kdf'
-import type { Connection, ConnectionTestResult } from '../types'
+import type { Connection, ConnectionTestResult, UnlockResult } from '../types'
 import {
   Copy,
   Database,
@@ -52,6 +52,10 @@ export function ConnectionsPage() {
   const [testFor, setTestFor] = useState<Connection | null>(null)
   const [testPassphrase, setTestPassphrase] = useState('')
   const [copied, setCopied] = useState(false)
+  const [unlockOpen, setUnlockOpen] = useState(false)
+  const [unlockPassphrase, setUnlockPassphrase] = useState('')
+  const [unlocking, setUnlocking] = useState(false)
+  const [unlockResult, setUnlockResult] = useState<UnlockResult | null>(null)
 
   const onUnauthorized = useCallback(() => {
     void signinRedirect()
@@ -161,6 +165,30 @@ export function ConnectionsPage() {
       handleError(err)
     } finally {
       setTestingId(null)
+    }
+  }
+
+  const closeUnlock = () => {
+    setUnlockOpen(false)
+    setUnlockPassphrase('')
+  }
+
+  const runUnlock = async () => {
+    if (!unlockPassphrase) return
+    setUnlocking(true)
+    setError(null)
+    setUnlockResult(null)
+    try {
+      const { argon2_salt } = await api.argon2Salt(token)
+      const k_user = await deriveKUser(unlockPassphrase, argon2_salt)
+      const result = await api.unlock(token, k_user)
+      setUnlockResult(result)
+      setUnlockPassphrase('')
+      if (result.ok) setUnlockOpen(false)
+    } catch (err) {
+      handleError(err)
+    } finally {
+      setUnlocking(false)
     }
   }
 
@@ -275,6 +303,15 @@ export function ConnectionsPage() {
         </div>
         <span className="pill">Zero-Trust Control Plane</span>
         <div className="spacer" />
+        <button
+          onClick={() => {
+            setUnlockOpen((v) => !v)
+            setUnlockResult(null)
+          }}
+          title="Unlock your credentials on the MCP server"
+        >
+          <Key width={15} height={15} /> Unlock
+        </button>
         {mfaVerified ? (
           <span className="pill ok">
             <ShieldCheck width={14} height={14} /> MFA verified
@@ -297,6 +334,60 @@ export function ConnectionsPage() {
           <LogOut width={15} height={15} /> Sign out
         </button>
       </header>
+
+      {unlockOpen && (
+        <div className="banner unlock">
+          <Key width={16} height={16} />
+          <span className="text">Unlock your credentials on the MCP server</span>
+          <div className="input-with-icon password-wrap unlock-input">
+            <span className="left-icon">
+              <Key width={14} height={14} />
+            </span>
+            <input
+              type="password"
+              value={unlockPassphrase}
+              autoFocus
+              autoComplete="off"
+              placeholder="Master passphrase"
+              onChange={(e) => setUnlockPassphrase(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void runUnlock()
+                if (e.key === 'Escape') closeUnlock()
+              }}
+            />
+          </div>
+          <button
+            className="primary"
+            onClick={() => void runUnlock()}
+            disabled={!unlockPassphrase || unlocking}
+          >
+            {unlocking ? 'Unlocking…' : 'Unlock'}
+          </button>
+          <button onClick={closeUnlock} disabled={unlocking}>
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {unlockResult && (
+        <div className={unlockResult.ok ? 'banner' : 'banner error'}>
+          <span className="dot" />
+          <span className="text">
+            {unlockResult.ok
+              ? `Unlocked ${unlockResult.credentials ?? 0} credential(s) — valid for ${unlockResult.expires_in ?? 0}s`
+              : (unlockResult.message ?? 'Unlock failed')}
+          </span>
+          <span className="meta">
+            <button
+              className="icon-btn"
+              onClick={() => setUnlockResult(null)}
+              aria-label="Dismiss"
+            >
+              <X width={14} height={14} />
+            </button>
+          </span>
+        </div>
+      )}
 
       {error && <div className="banner error">{error}</div>}
       {savedTest && (
