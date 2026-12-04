@@ -117,4 +117,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  testSavedConnection: (token: string, id: number, kUser: string) =>
+    request<ConnectionTestResult>(token, `/api/connections/${id}/test`, {
+      method: 'POST',
+      body: JSON.stringify({ k_user: kUser }),
+    }),
 }

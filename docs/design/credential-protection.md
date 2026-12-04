@@ -87,7 +87,7 @@ stored credentials.
 | No version marker on rows or blobs | rotation is impossible | `cred_key_version` column + blob version byte |
 | No AAD | ciphertext is not bound to its row/version | AAD = `sub ‖ cred_id ‖ server_key_version` |
 | Password kept as `str`, no TTL | long residency, no zeroization | `bytearray` buffers + TTL eviction (§7.3) |
-| `K_user` unavailable on the MCP tool path | target model cannot run as written | **Open question (§11 Q1)** |
+| `K_user` unavailable on the MCP tool path | target model cannot run as written | Token-verified `POST /unlock` + RAM-only owner-scoped DEK cache (§7.2) |
 
 ---
 
@@ -180,19 +180,28 @@ Mapping to the original design table: `cred_id` → `connection_users.id`;
 
 ### 7.2 Unlock / Reconnect (MCP server)
 
-1. Caller presents an OIDC bearer token; `sub` is taken from the token.
-2. Server verifies `record.sub == caller.sub`, derives `DEK`, decrypts, and
-   opens or reuses the DB connection pool.
-3. See §11 Q1 — the MCP path has no interactive passphrase, so `K_user` must be
-   sourced via one of the options listed there.
+1. A user `POST`s their `K_user` to `/unlock` on the MCP server with an OIDC
+   bearer token; the server takes `sub` from the **verified** token, never from
+   the request body, so a caller can only unlock their own credentials.
+2. For every credential `sub` owns the server derives its `DEK` from
+   `K_user` + `K_server`, then immediately re-wraps that `DEK` under a **fresh
+   random key generated for this unlock** (never `K_server`) and keeps the
+   `{kek, wrapped DEKs}` pair **only in its own RAM**, keyed by `sub`.
+3. On a tool call the server unwraps the `DEK` it needs (and zeroizes the copy
+   right after use), decrypts the credential, and opens or reuses the DB
+   connection pool — no passphrase prompt for the life of the unlock.
+4. The unlock is owner-scoped and lapses after the idle TTL; it never touches the
+   meta database.
 
 ### 7.3 Memory Lifecycle
 
-- Cache unlocked sessions/pools keyed by `(sub, cred_id)` with a bounded
-  **idle TTL** (15–30 min) and a **max TTL**, so driver reconnects work without
-  re-prompting within the TTL.
-- On TTL expiry, explicit lock, logout, or disconnect: evict the entry and zero
-  sensitive `bytearray` buffers.
+- Unlock sessions live **only in the MCP server's RAM**, keyed by `sub` (owner),
+  with a bounded **idle TTL** (15–30 min) that refreshes each time a DEK is used.
+- Each session holds a per-unlock random wrapping key (`kek`) plus the wrapped
+  DEKs. A `DEK` exists as plaintext only for the instant it is needed and is
+  zeroized immediately after.
+- On TTL expiry, explicit lock, or process exit: drop the session and zero the
+  `kek` and every wrapped-DEK buffer. No DEK is ever persisted.
 - Never log DSNs, passwords, key material, or ciphertext.
 
 ---
@@ -259,15 +268,14 @@ Rollback: keep the legacy key available and the dual-read path until P3.
 
 ## 11. Open Questions
 
-- **Q1 (blocking) — How does the MCP server obtain `K_user` or `DEK` at tool-call
-  time?** The MCP path is driven by an LLM client over OIDC bearer tokens with no
-  interactive passphrase, so `K_user` cannot be derived there. Options:
-  1. A shared unlock broker / KMS holding `DEK` with a TTL (weakens the split).
-  2. A session unlock token issued by admin-web and exchanged for `K_user`.
-  3. Keep the MCP read path on a single key and apply the split-key model only to
-     the admin write path.
-
-  The design is not implementable until one option is chosen.
+- **Q1 (resolved) — How does the MCP server obtain `K_user`/`DEK` at tool-call
+  time?** Decision: the MCP server hosts a token-verified `POST /unlock` and
+  keeps a **RAM-only, owner-scoped** DEK cache. A user delivers `K_user` once;
+  the server derives each `DEK`, immediately re-wraps it under a **fresh random
+  per-unlock key** (never `K_server`), and holds the result only in process
+  memory with an idle TTL (`§7.2`/`§7.3`). Nothing is persisted, so a DB-only
+  breach — even with `K_server` — yields nothing. A host operator can still read
+  a running process's memory; the window is bounded and owner-scoped.
 - **Q2 — TOTP enforcement:** confirm 2FA is enforced via Keycloak OTP step-up
   (`acr`/`amr` claims) rather than an app-implemented Google Authenticator
   (recommended; matches the current IdP).

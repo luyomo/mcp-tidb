@@ -6,8 +6,8 @@ credentials that the yomo MCP server reads from its meta schema
 
 It replaces the interim `yomo-mcp-admin` CLI: register / edit / delete connection
 profiles and their credentials, with a live connection test before anything is
-persisted. Credentials are sealed with the same AES-256-GCM cipher and key
-(`YOMO_MCP_CREDENTIAL_KEY`) as the MCP server.
+persisted. Credentials are sealed with the same split-key (v2) envelope cipher
+(`K_SERVER_V1` / `ACTIVE_SERVER_KEY_VERSION`) as the MCP server.
 
 ## Layout
 
@@ -39,14 +39,15 @@ Create a public client (Standard Flow, PKCE) in realm `mcp`:
 
 ```bash
 cd backend
-cp .env.example .env       # fill in TIDB_* + YOMO_MCP_CREDENTIAL_KEY
+cp .env.example .env       # fill in TIDB_* + K_SERVER_V1
 uv sync
 uv run python -m app.main  # or: uv run uvicorn app.main:app --port 8000
 ```
 
 Config is read from the environment; the meta-database variables (`TIDB_*`,
-`YOMO_MCP_META_DATABASE`, `YOMO_MCP_CREDENTIAL_KEY`) are shared with the MCP
-server so both target the same registry.
+`YOMO_MCP_META_DATABASE`) and the sealing keys (`K_SERVER_V1`,
+`ACTIVE_SERVER_KEY_VERSION`) are shared with the MCP server so both target the
+same registry.
 
 ### Endpoints
 

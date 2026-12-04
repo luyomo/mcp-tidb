@@ -82,6 +82,14 @@ class ConnectionTestRequest(ConnectionBase):
     password: str
 
 
+class ConnectionTestSavedRequest(BaseModel):
+    """``K_user`` used to decrypt a saved credential for an on-demand test."""
+
+    k_user: str = Field(
+        ..., description="base64-encoded K_user derived client-side from the passphrase"
+    )
+
+
 class ConnectionTestResult(BaseModel):
     ok: bool
     message: str

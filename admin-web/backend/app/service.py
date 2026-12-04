@@ -11,7 +11,6 @@ import logging
 from typing import Any
 
 from pytidb import TiDBClient
-from pytidb.ext.mcp.crypto import keyring_from_env
 from pytidb.ext.mcp.store import CredentialCipher, MetaStore, connect_meta_client
 
 log = logging.getLogger("mcp_admin.service")
@@ -34,7 +33,7 @@ class AdminService:
 
     def __init__(self) -> None:
         self._client = connect_meta_client()
-        self._meta = MetaStore(self._client, CredentialCipher(), keyring_from_env())
+        self._meta = MetaStore(self._client, CredentialCipher())
 
     def close(self) -> None:
         self._client.disconnect()
@@ -110,6 +109,31 @@ class AdminService:
         finally:
             if client is not None:
                 client.disconnect()
+
+    def test_saved_connection(self, sub: str, db_id: int, k_user: bytes) -> str:
+        """Test a saved connection by decrypting its stored credential.
+
+        Opens the (split-key) stored password with the caller-supplied
+        ``k_user`` and runs a live connection test.  The connection's first
+        saved credential is used.
+        """
+        self._owned_connection(sub, db_id)
+        users = self._meta.list_connection_users(db_id)
+        if not users:
+            raise ConnectionTestError("No credential is saved for this connection")
+        try:
+            target = self._meta.resolve(int(users[0]["id"]), k_user=k_user)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller as 400
+            raise ConnectionTestError(
+                f"Could not decrypt the stored credential: {exc}"
+            ) from exc
+        return self.test_connection(
+            endpoint=target.endpoint,
+            port=int(target.port),
+            user_name=target.user_name,
+            password=target.password,
+            db_name=target.db_name,
+        )
 
     # -- connection profiles -------------------------------------------------
 

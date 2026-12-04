@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import type { Connection, ConnectionTestResult } from '../types'
+import { Database, Eye, EyeOff, Key, Save, Trash } from './icons'
 
 export interface ConnectionFormState {
   db_name: string
@@ -48,8 +50,49 @@ interface Props {
   onSubmit: () => void
   onCancel: () => void
   onTest: () => void
+  onDelete?: () => void
   busy: boolean
   testResult: ConnectionTestResult | null
+}
+
+function PasswordField({
+  label,
+  value,
+  onChange,
+  placeholder,
+  required,
+}: {
+  label: string
+  value: string
+  onChange: (v: string) => void
+  placeholder?: string
+  required?: boolean
+}) {
+  const [show, setShow] = useState(false)
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <div className="password-wrap">
+        <input
+          type={show ? 'text' : 'password'}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          required={required}
+          autoComplete="new-password"
+        />
+        <button
+          type="button"
+          className="toggle-visibility"
+          onClick={() => setShow((s) => !s)}
+          aria-label={show ? 'Hide password' : 'Show password'}
+          tabIndex={-1}
+        >
+          {show ? <EyeOff width={15} height={15} /> : <Eye width={15} height={15} />}
+        </button>
+      </div>
+    </label>
+  )
 }
 
 export function ConnectionForm({
@@ -59,6 +102,7 @@ export function ConnectionForm({
   onSubmit,
   onCancel,
   onTest,
+  onDelete,
   busy,
   testResult,
 }: Props) {
@@ -74,34 +118,61 @@ export function ConnectionForm({
 
   return (
     <form
-      className="card form"
+      className="card"
       onSubmit={(event) => {
         event.preventDefault()
         onSubmit()
       }}
     >
-      <h3>{mode === 'create' ? 'New connection' : `Edit connection`}</h3>
+      <div className="card-head">
+        <div className="meta">
+          <Database width={17} height={17} style={{ color: 'var(--primary)' }} />
+          <h3>{mode === 'create' ? 'New connection' : 'Edit connection'}</h3>
+        </div>
+        {mode === 'edit' && onDelete && (
+          <button
+            type="button"
+            className="danger"
+            onClick={onDelete}
+            disabled={busy}
+          >
+            <Trash width={14} height={14} /> Delete connection
+          </button>
+        )}
+      </div>
 
-      <label>
-        Database name
-        <input
-          value={value.db_name}
-          onChange={(e) => set('db_name', e.target.value)}
-          required
-        />
-      </label>
+      <div className="form-grid">
+        <label className="field">
+          <span>Database name</span>
+          <input
+            value={value.db_name}
+            onChange={(e) => set('db_name', e.target.value)}
+            required
+          />
+        </label>
 
-      <div className="row">
-        <label className="grow">
-          Endpoint (host)
+        <label className="field">
+          <span>Database type</span>
+          <select
+            value={value.db_type}
+            onChange={(e) => set('db_type', e.target.value)}
+          >
+            <option value="tidb">tidb</option>
+            <option value="mysql">mysql</option>
+          </select>
+        </label>
+
+        <label className="field">
+          <span>Endpoint (host)</span>
           <input
             value={value.endpoint}
             onChange={(e) => set('endpoint', e.target.value)}
             required
           />
         </label>
-        <label className="narrow">
-          Port
+
+        <label className="field">
+          <span>Port</span>
           <input
             type="number"
             value={value.port}
@@ -109,18 +180,9 @@ export function ConnectionForm({
             required
           />
         </label>
-      </div>
 
-      <div className="row">
-        <label className="grow">
-          Database type
-          <input
-            value={value.db_type}
-            onChange={(e) => set('db_type', e.target.value)}
-          />
-        </label>
-        <label className="grow">
-          Description
+        <label className="field full">
+          <span>Description</span>
           <input
             value={value.description}
             onChange={(e) => set('description', e.target.value)}
@@ -129,73 +191,96 @@ export function ConnectionForm({
       </div>
 
       {mode === 'create' && (
-        <fieldset>
-          <legend>Credential</legend>
-          <label>
-            User name
-            <input
-              value={value.user_name}
-              onChange={(e) => set('user_name', e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            Password
-            <input
-              type="password"
+        <>
+          <div className="section-label">Credential</div>
+          <div className="form-grid">
+            <label className="field">
+              <span>Username</span>
+              <input
+                value={value.user_name}
+                onChange={(e) => set('user_name', e.target.value)}
+                placeholder="e.g. 3zbmBbveDMxFE8A.mcp_rw"
+                required
+              />
+            </label>
+            <PasswordField
+              label="Password"
               value={value.password}
-              onChange={(e) => set('password', e.target.value)}
+              onChange={(v) => set('password', v)}
+              placeholder="Database user password"
               required
             />
-          </label>
-          <label>
-            Credential description
-            <input
-              value={value.user_description}
-              onChange={(e) => set('user_description', e.target.value)}
-            />
-          </label>
-          <label>
-            Master passphrase
-            <input
-              type="password"
-              value={value.passphrase}
-              onChange={(e) => set('passphrase', e.target.value)}
-              required
-              title="One passphrase protects all your DB credentials. Remember it — it cannot be recovered."
-            />
-          </label>
-          <label>
-            Confirm passphrase
-            <input
-              type="password"
-              value={value.passphraseConfirm}
-              onChange={(e) => set('passphraseConfirm', e.target.value)}
-              required
-            />
-          </label>
-          {value.passphraseConfirm &&
-            value.passphrase !== value.passphraseConfirm && (
-              <p className="error">Passphrases do not match.</p>
+            <label className="field">
+              <span>Master passphrase</span>
+              <div className="input-with-icon password-wrap">
+                <span className="left-icon">
+                  <Key width={14} height={14} />
+                </span>
+                <input
+                  type="password"
+                  value={value.passphrase}
+                  onChange={(e) => set('passphrase', e.target.value)}
+                  placeholder="Client-side encryption passphrase"
+                  required
+                  autoComplete="new-password"
+                />
+              </div>
+            </label>
+            <label className="field">
+              <span>Description</span>
+              <input
+                value={value.user_description}
+                onChange={(e) => set('user_description', e.target.value)}
+                placeholder="e.g. Read-only user for MCP server"
+              />
+            </label>
+            <label className="field full">
+              <span>Confirm passphrase</span>
+              <input
+                type="password"
+                value={value.passphraseConfirm}
+                onChange={(e) => set('passphraseConfirm', e.target.value)}
+                placeholder="Re-enter master passphrase"
+                required
+                autoComplete="new-password"
+              />
+            </label>
+            {passphraseMismatch && (
+              <p className="error full" style={{ margin: 0 }}>
+                Passphrases do not match.
+              </p>
             )}
-          <p className="muted small">
-            One passphrase protects all your DB credentials. It is used to
-            derive an encryption key in your browser and is never sent to the
-            server. <strong>If you forget it, stored credentials cannot be
-            recovered.</strong>
-          </p>
-        </fieldset>
+          </div>
+
+          <div className="warning">
+            <Key width={16} height={16} className="warn-icon" />
+            <span>
+              One passphrase protects all your DB credentials. It is used to
+              derive an encryption key in your browser and is never sent to the
+              server. <strong>If you forget it, stored credentials cannot be
+              recovered.</strong>
+            </span>
+          </div>
+
+          {testResult && (
+            <p className={testResult.ok ? 'ok' : 'error'} style={{ marginTop: 12 }}>
+              {testResult.ok
+                ? `Connection OK${testResult.server_version ? ` — ${testResult.server_version}` : ''}`
+                : testResult.message}
+            </p>
+          )}
+        </>
       )}
 
-      {testResult && (
-        <p className={testResult.ok ? 'ok' : 'error'}>
+      {mode === 'edit' && testResult && (
+        <p className={testResult.ok ? 'ok' : 'error'} style={{ marginTop: 12 }}>
           {testResult.ok
             ? `Connection OK${testResult.server_version ? ` — ${testResult.server_version}` : ''}`
             : testResult.message}
         </p>
       )}
 
-      <div className="actions">
+      <div className="form-actions">
         {mode === 'create' && (
           <button type="button" onClick={onTest} disabled={busy}>
             Test connection
@@ -204,8 +289,13 @@ export function ConnectionForm({
         <button type="button" onClick={onCancel} disabled={busy}>
           Cancel
         </button>
-        <button className="primary" type="submit" disabled={busy || passphraseMismatch}>
-          {busy ? 'Saving…' : mode === 'create' ? 'Create' : 'Save'}
+        <button
+          className="primary"
+          type="submit"
+          disabled={busy || passphraseMismatch}
+        >
+          <Save width={14} height={14} />
+          {busy ? 'Saving…' : mode === 'create' ? 'Create' : 'Save changes'}
         </button>
       </div>
     </form>

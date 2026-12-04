@@ -17,6 +17,7 @@ from ..schemas import (
     ConnectionOut,
     ConnectionTestRequest,
     ConnectionTestResult,
+    ConnectionTestSavedRequest,
     ConnectionUpdate,
     ConnectionUserCreate,
     ConnectionUserOut,
@@ -99,6 +100,25 @@ def test_connection(
             user_name=payload.user_name,
             password=payload.password,
             db_name=payload.db_name,
+        )
+    except ConnectionTestError as exc:
+        return ConnectionTestResult(ok=False, message=str(exc))
+    return ConnectionTestResult(
+        ok=True, message="Connection succeeded", server_version=version
+    )
+
+
+@router.post("/connections/{db_id}/test", response_model=ConnectionTestResult)
+def test_saved_connection(
+    db_id: int,
+    payload: ConnectionTestSavedRequest,
+    sub: str = Depends(get_subject),
+    service: AdminService = Depends(get_service),
+) -> ConnectionTestResult:
+    """Test a saved connection using its stored credential, decrypted in-memory."""
+    try:
+        version = service.test_saved_connection(
+            sub, db_id, _decode_k_user(payload.k_user)
         )
     except ConnectionTestError as exc:
         return ConnectionTestResult(ok=False, message=str(exc))

@@ -260,6 +260,84 @@ def open_credential(
         zeroize(dek)
 
 
+def open_credential_with_dek(
+    sealed: SealedCredential, *, dek: bytes, aad: bytes
+) -> bytes:
+    """Open a v2 envelope with an already-derived ``DEK``.
+
+    Used on the MCP read path, where the ``DEK`` comes from the shared unlock
+    cache/records instead of a freshly supplied ``K_user``.  The caller's buffer
+    is left untouched; a scratch copy is zeroized here.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    scratch = bytearray(dek)
+    try:
+        return AESGCM(scratch).decrypt(sealed.aes_nonce, sealed.ciphertext, aad)
+    finally:
+        zeroize(scratch)
+
+
+# ---------------------------------------------------------------------------
+# Unlock wrapping
+#
+# When a user unlocks, the MCP server derives each credential's DEK and wraps it
+# under a *fresh random key generated for that unlock* -- never ``K_server`` --
+# held only in the server's memory.  The wrap keeps a plaintext DEK out of a
+# long-lived cache buffer; nothing here is ever persisted.
+# ---------------------------------------------------------------------------
+
+#: AAD prefix for wrapped DEKs, so a wrap cannot be replayed to another row.
+_UNLOCK_AAD_PREFIX = b"db-cred-unlock-v1"
+
+
+def _unlock_aad(sub: str, cred_id: object, key_version: object) -> bytes:
+    return _UNLOCK_AAD_PREFIX + b"".join(
+        _length_prefixed(f) for f in (sub, cred_id, key_version)
+    )
+
+
+def wrap_dek(
+    *,
+    dek: bytes,
+    kek: bytes,
+    sub: str,
+    cred_id: object,
+    key_version: object,
+) -> bytes:
+    """Wrap a ``DEK`` under a per-unlock ``kek`` -> ``nonce(12) || ciphertext+tag``."""
+    if len(kek) != KEY_LEN:
+        raise ValueError(f"kek must be {KEY_LEN} bytes")
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = os.urandom(NONCE_LEN)
+    ciphertext = AESGCM(kek).encrypt(
+        nonce, bytes(dek), _unlock_aad(sub, cred_id, key_version)
+    )
+    return nonce + ciphertext
+
+
+def unwrap_dek(
+    *,
+    wrapped: bytes,
+    kek: bytes,
+    sub: str,
+    cred_id: object,
+    key_version: object,
+) -> bytes:
+    """Reverse of :func:`wrap_dek`; raises ``InvalidTag`` if bound fields differ."""
+    if len(kek) != KEY_LEN:
+        raise ValueError(f"kek must be {KEY_LEN} bytes")
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce, ciphertext = wrapped[:NONCE_LEN], wrapped[NONCE_LEN:]
+    return AESGCM(kek).decrypt(
+        nonce, ciphertext, _unlock_aad(sub, cred_id, key_version)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Passphrase verification blob
 #

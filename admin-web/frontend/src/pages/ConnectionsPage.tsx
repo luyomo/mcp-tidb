@@ -11,8 +11,27 @@ import {
 import { UserPanel } from '../components/UserPanel'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
+import {
+  Copy,
+  Database,
+  Key,
+  LogOut,
+  Refresh,
+  Plus,
+  Search,
+  ShieldCheck,
+  X,
+  Zap,
+} from '../components/icons'
 
 type Mode = 'idle' | 'create' | 'edit'
+
+interface SavedTestState {
+  name: string
+  result: ConnectionTestResult
+  latencyMs: number
+  at: Date
+}
 
 export function ConnectionsPage() {
   const { user, signinRedirect, signoutRedirect } = useAuth()
@@ -27,6 +46,12 @@ export function ConnectionsPage() {
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [filter, setFilter] = useState('')
+  const [savedTest, setSavedTest] = useState<SavedTestState | null>(null)
+  const [testingId, setTestingId] = useState<number | null>(null)
+  const [testFor, setTestFor] = useState<Connection | null>(null)
+  const [testPassphrase, setTestPassphrase] = useState('')
+  const [copied, setCopied] = useState(false)
 
   const onUnauthorized = useCallback(() => {
     void signinRedirect()
@@ -107,6 +132,38 @@ export function ConnectionsPage() {
     }
   }
 
+  const startTest = (connection: Connection) => {
+    setTestFor(connection)
+    setTestPassphrase('')
+    setSavedTest(null)
+    setError(null)
+  }
+
+  const runSavedTest = async () => {
+    if (!testFor || !testPassphrase) return
+    setTestingId(testFor.id)
+    setSavedTest(null)
+    setError(null)
+    const start = performance.now()
+    try {
+      const { argon2_salt } = await api.argon2Salt(token)
+      const k_user = await deriveKUser(testPassphrase, argon2_salt)
+      const result = await api.testSavedConnection(token, testFor.id, k_user)
+      setSavedTest({
+        name: testFor.db_name,
+        result,
+        latencyMs: Math.round(performance.now() - start),
+        at: new Date(),
+      })
+      setTestFor(null)
+      setTestPassphrase('')
+    } catch (err) {
+      handleError(err)
+    } finally {
+      setTestingId(null)
+    }
+  }
+
   const submit = async () => {
     setBusy(true)
     setError(null)
@@ -183,90 +240,243 @@ export function ConnectionsPage() {
     }
   }
 
+  const copySub = async () => {
+    const sub = user?.profile.sub
+    if (!sub) return
+    try {
+      await navigator.clipboard.writeText(sub)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1200)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const filtered = connections.filter((c) => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return true
+    return (
+      c.db_name.toLowerCase().includes(q) ||
+      c.endpoint.toLowerCase().includes(q) ||
+      (c.description ?? '').toLowerCase().includes(q)
+    )
+  })
+
   const editingId = mode === 'edit' ? selected?.id : undefined
 
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand">MCP Admin</div>
+        <div className="brand">
+          <span className="brand-logo">
+            <Database width={18} height={18} />
+          </span>
+          MCP Admin
+        </div>
+        <span className="pill">Zero-Trust Control Plane</span>
         <div className="spacer" />
         {mfaVerified ? (
-          <span className="muted small">MFA verified</span>
+          <span className="pill ok">
+            <ShieldCheck width={14} height={14} /> MFA verified
+          </span>
         ) : (
-          <span className="muted small">MFA not detected</span>
+          <span className="pill">MFA not detected</span>
         )}
-        <span className="muted">{user?.profile.sub}</span>
-        <button onClick={() => void signoutRedirect()}>Sign out</button>
+        <span className="sub-chip" title={user?.profile.sub}>
+          {user?.profile.sub}
+          <button
+            className="icon-btn"
+            onClick={copySub}
+            title={copied ? 'Copied' : 'Copy sub'}
+            aria-label="Copy subject id"
+          >
+            <Copy width={13} height={13} />
+          </button>
+        </span>
+        <button onClick={() => void signoutRedirect()}>
+          <LogOut width={15} height={15} /> Sign out
+        </button>
       </header>
 
       {error && <div className="banner error">{error}</div>}
+      {savedTest && (
+        <div className={savedTest.result.ok ? 'banner' : 'banner error'}>
+          <span className="dot" />
+          <span className="text">
+            {savedTest.name}:{' '}
+            {savedTest.result.ok
+              ? `connection OK${savedTest.result.server_version ? ` — ${savedTest.result.server_version}` : ''}`
+              : savedTest.result.message}
+          </span>
+          <span className="meta">
+            <span className="latency">{savedTest.latencyMs}ms</span>
+            <span>Just now</span>
+            <button
+              className="icon-btn"
+              onClick={() => setSavedTest(null)}
+              aria-label="Dismiss"
+            >
+              <X width={14} height={14} />
+            </button>
+          </span>
+        </div>
+      )}
 
       <div className="layout">
         <section className="col">
           <div className="card">
             <div className="card-head">
-              <h3>Connections</h3>
+              <div className="meta">
+                <h3>Connections</h3>
+                <span className="badge count">{connections.length}</span>
+              </div>
               <div className="actions">
                 <button onClick={() => void load()} disabled={loading}>
-                  Refresh
+                  <Refresh width={14} height={14} /> Refresh
                 </button>
                 <button className="primary" onClick={startCreate}>
-                  New connection
+                  <Plus width={14} height={14} /> New connection
                 </button>
               </div>
+            </div>
+
+            <div className="search">
+              <span className="search-icon">
+                <Search width={15} height={15} />
+              </span>
+              <input
+                placeholder="Filter by database, host, or description…"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+              />
             </div>
 
             {loading ? (
               <p className="muted">Loading…</p>
             ) : (
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Database</th>
-                    <th>Endpoint</th>
-                    <th>Description</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {connections.map((connection) => (
-                    <tr
-                      key={connection.id}
-                      className={editingId === connection.id ? 'selected' : ''}
-                    >
-                      <td>{connection.id}</td>
-                      <td>
+              <div className="conn-list">
+                <div className="conn-head">
+                  <span>ID · Target endpoint</span>
+                  <span>Quick actions</span>
+                </div>
+                {filtered.map((connection) => (
+                  <div
+                    key={connection.id}
+                    className={
+                      'conn-card' +
+                      (editingId === connection.id ? ' selected' : '')
+                    }
+                    onClick={() => startEdit(connection)}
+                  >
+                    <div className="conn-row">
+                      <span className="badge">#{connection.id}</span>
+                      <span className="conn-name grow">
                         {connection.db_name}
-                        <div className="muted small">{connection.db_type}</div>
-                      </td>
-                      <td>
-                        {connection.endpoint}:{connection.port}
-                      </td>
-                      <td>{connection.description}</td>
-                      <td className="right nowrap">
-                        <button onClick={() => startEdit(connection)}>
-                          Edit
+                      </span>
+                      <span className="badge type">{connection.db_type}</span>
+                      <div className="actions">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            startTest(connection)
+                          }}
+                          disabled={busy || testingId === connection.id}
+                        >
+                          <Zap width={13} height={13} />
+                          {testingId === connection.id
+                            ? 'Testing…'
+                            : 'Test'}
                         </button>
                         <button
-                          className="danger"
-                          onClick={() => void remove(connection)}
-                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            startEdit(connection)
+                          }}
                         >
-                          Delete
+                          Edit
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                  {connections.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="muted">
-                        No connections yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+                      </div>
+                    </div>
+                    <div className="conn-endpoint">
+                      <span className="endpoint-text">
+                        {connection.endpoint}:{connection.port}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void navigator.clipboard.writeText(
+                            `${connection.endpoint}:${connection.port}`,
+                          )
+                        }}
+                        title="Copy endpoint"
+                      >
+                        <Copy width={12} height={12} />
+                      </button>
+                    </div>
+                    {connection.description && (
+                      <div className="conn-desc">{connection.description}</div>
+                    )}
+                    {testFor?.id === connection.id && (
+                      <div className="test-inline">
+                        <label className="field grow">
+                          <span>Master passphrase</span>
+                          <div className="input-with-icon password-wrap">
+                            <span className="left-icon">
+                              <Key width={14} height={14} />
+                            </span>
+                            <input
+                              type="password"
+                              value={testPassphrase}
+                              autoFocus
+                              autoComplete="off"
+                              placeholder="Client-side encryption passphrase"
+                              onChange={(e) =>
+                                setTestPassphrase(e.target.value)
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void runSavedTest()
+                                if (e.key === 'Escape') setTestFor(null)
+                              }}
+                            />
+                          </div>
+                        </label>
+                        <button
+                          className="primary"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void runSavedTest()
+                          }}
+                          disabled={
+                            !testPassphrase ||
+                            testingId === connection.id
+                          }
+                        >
+                          {testingId === connection.id
+                            ? 'Testing…'
+                            : 'Run test'}
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setTestFor(null)
+                          }}
+                          disabled={testingId === connection.id}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {filtered.length === 0 && (
+                  <div className="empty">
+                    {connections.length === 0
+                      ? 'No connections yet.'
+                      : 'No connections match your filter.'}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </section>
@@ -281,6 +491,7 @@ export function ConnectionsPage() {
                 onSubmit={() => void submit()}
                 onCancel={cancel}
                 onTest={() => void runTest()}
+                onDelete={selected ? () => void remove(selected) : undefined}
                 busy={busy}
                 testResult={testResult}
               />

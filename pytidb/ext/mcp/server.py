@@ -1,3 +1,6 @@
+import atexit
+import base64
+import binascii
 import logging
 import os
 import re
@@ -11,14 +14,18 @@ from mcp.server.mcpserver.exceptions import ToolError
 from dataclasses import dataclass
 
 from pydantic import MySQLDsn
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from pytidb import TiDBClient
 from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN
 from pytidb.ext.mcp import auth as mcp_auth
+from pytidb.ext.mcp.crypto import KEY_LEN
 from pytidb.ext.mcp.store import (
     CredentialCipher,
     MetaStore,
     connect_meta_client,
+    get_unlock_store,
 )
 
 # Configure logging
@@ -202,6 +209,7 @@ class AppContext:
 @asynccontextmanager
 async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
     meta_client = None
+    meta = None
     registry = None
     try:
         log.info("Connecting to meta database...")
@@ -311,6 +319,80 @@ via the `<db_name>.<table_name>` syntax.
     auth=_auth_settings,
     token_verifier=_token_verifier,
 )
+
+
+# Unlock (RAM-only)
+#
+# The MCP server runs as a separate process from the admin API and has no
+# passphrase of its own, so a user delivers ``K_user`` here once: the server
+# derives each of their credentials' DEKs, re-wraps every DEK under a fresh
+# random key generated for that unlock (never K_server), and keeps the result
+# only in this process's memory -- see ``pytidb.ext.mcp.store.UnlockStore``.
+#
+# The route is registered with ``custom_route``, which bypasses the SDK's
+# bearer-auth middleware by design, so it verifies the caller itself and derives
+# the owner (``sub``) from the verified token: a caller can only ever unlock the
+# credentials they own.
+
+
+@mcp.custom_route("/unlock", methods=["POST"])
+async def unlock_route(request: Request) -> Response:
+    """Unlock the authenticated caller's credentials for the idle TTL.
+
+    Body: ``{"k_user": "<base64 of 32 bytes>"}``.  The owner is taken from the
+    verified bearer token -- never from the body -- so no request can unlock
+    another user's credentials.  ``K_user`` is used only to derive the DEKs and
+    is never stored.
+    """
+    sub = mcp_auth.current_subject()
+    if not sub:
+        return JSONResponse(
+            {"error": "authentication required"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    raw = body.get("k_user") if isinstance(body, dict) else None
+    if not isinstance(raw, str):
+        return JSONResponse(
+            {"error": "k_user must be a base64 string"}, status_code=400
+        )
+    try:
+        k_user = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        return JSONResponse({"error": "k_user must be valid base64"}, status_code=400)
+    if len(k_user) != KEY_LEN:
+        return JSONResponse(
+            {"error": f"k_user must decode to {KEY_LEN} bytes"}, status_code=400
+        )
+
+    meta_client = connect_meta_client()
+    try:
+        meta = MetaStore(meta_client, CredentialCipher())
+        count = meta.unlock(sub, k_user)
+    except Exception as e:  # noqa: BLE001 - never leak internals to the caller
+        log.error("unlock failed for %s: %s", sub, e)
+        return JSONResponse({"error": "unlock failed"}, status_code=500)
+    finally:
+        meta_client.disconnect()
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "credentials": count,
+            "expires_in": int(get_unlock_store().ttl_seconds),
+        }
+    )
+
+
+# The unlock store is process-wide (the route runs outside any MCP session), so
+# it is NOT cleared when an SSE connection closes -- other sessions may still
+# need it.  Wipe it once, at process exit.
+atexit.register(get_unlock_store().clear)
 
 
 # Tools

@@ -3,6 +3,16 @@ import { api, ApiError } from '../api/client'
 import { useMfaVerified } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { ConnectionUser } from '../types'
+import {
+  AlertTriangle,
+  Copy,
+  Eye,
+  EyeOff,
+  Key,
+  Plus,
+  ShieldCheck,
+  Users,
+} from './icons'
 
 interface Props {
   token: string
@@ -30,6 +40,8 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
     description: '',
     passphrase: '',
   })
+  const [showAddPw, setShowAddPw] = useState(false)
+  const [showAddPass, setShowAddPass] = useState(false)
 
   const handleError = useCallback(
     (err: unknown) => {
@@ -78,6 +90,8 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
         k_user,
       })
       setForm({ user_name: '', password: '', description: '', passphrase: '' })
+      setShowAddPw(false)
+      setShowAddPass(false)
       await load()
     } catch (err) {
       handleError(err)
@@ -156,12 +170,21 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
   return (
     <div className="card">
       <div className="card-head">
-        <h3>Database users</h3>
-        <span className="muted small">
-          {mfaVerified ? 'MFA verified' : 'MFA not detected'}
-        </span>
+        <div className="meta">
+          <Users width={17} height={17} style={{ color: 'var(--accent)' }} />
+          <h3>Database users</h3>
+        </div>
+        {mfaVerified ? (
+          <span className="pill ok">
+            <ShieldCheck width={14} height={14} /> MFA verified
+          </span>
+        ) : (
+          <span className="pill">MFA not detected</span>
+        )}
       </div>
+
       {error && <p className="error">{error}</p>}
+
       {loading ? (
         <p className="muted">Loading…</p>
       ) : (
@@ -171,16 +194,27 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
               <th>ID</th>
               <th>User</th>
               <th>Description</th>
-              <th />
+              <th className="right">Actions</th>
             </tr>
           </thead>
           <tbody>
             {users.map((user) => (
               <tr key={user.id}>
                 <td>{user.id}</td>
-                <td>{user.user_name}</td>
+                <td>
+                  <span className="mono">{user.user_name}</span>
+                  <button
+                    className="icon-btn"
+                    onClick={() =>
+                      void navigator.clipboard.writeText(user.user_name)
+                    }
+                    title="Copy username"
+                  >
+                    <Copy width={12} height={12} />
+                  </button>
+                </td>
                 <td>{user.description}</td>
-                <td className="right">
+                <td className="right nowrap">
                   <button
                     onClick={() =>
                       editingUserId === user.id
@@ -189,7 +223,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                     }
                     disabled={busy}
                   >
-                    {editingUserId === user.id ? 'Cancel edit' : 'Edit'}
+                    {editingUserId === user.id ? 'Cancel' : 'Edit'}
                   </button>
                   <button
                     className="danger"
@@ -206,23 +240,15 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                 editingUserId === user.id && (
                   <tr key={`edit-${user.id}`}>
                     <td colSpan={4}>
-                      <form
-                        className="credential-edit"
-                        onSubmit={(event) => {
-                          event.preventDefault()
-                          void saveUser(user.id)
-                        }}
-                      >
-                        <strong>
-                          Update and re-encrypt {user.user_name}
-                        </strong>
+                      <div className="credential-edit">
+                        <strong>Update and re-encrypt {user.user_name}</strong>
                         <p className="muted small">
                           Re-enter the database password to verify it and
                           migrate this row to split-key encryption.
                         </p>
-                        <div className="row">
-                          <label>
-                            Database user
+                        <div className="form-grid">
+                          <label className="field">
+                            <span>Database user</span>
                             <input
                               value={editForm.user_name}
                               onChange={(event) =>
@@ -234,23 +260,25 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                               required
                             />
                           </label>
-                          <label>
-                            Database password
-                            <input
-                              type="password"
-                              value={editForm.password}
-                              onChange={(event) =>
-                                setEditForm({
-                                  ...editForm,
-                                  password: event.target.value,
-                                })
-                              }
-                              required
-                              autoComplete="new-password"
-                            />
+                          <label className="field">
+                            <span>Database password</span>
+                            <div className="password-wrap">
+                              <input
+                                type="password"
+                                value={editForm.password}
+                                onChange={(event) =>
+                                  setEditForm({
+                                    ...editForm,
+                                    password: event.target.value,
+                                  })
+                                }
+                                required
+                                autoComplete="new-password"
+                              />
+                            </div>
                           </label>
-                          <label>
-                            Master passphrase
+                          <label className="field">
+                            <span>Master passphrase</span>
                             <input
                               type="password"
                               value={editForm.passphrase}
@@ -264,8 +292,8 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                               autoComplete="new-password"
                             />
                           </label>
-                          <label>
-                            Confirm passphrase
+                          <label className="field">
+                            <span>Confirm passphrase</span>
                             <input
                               type="password"
                               value={editForm.passphraseConfirm}
@@ -279,25 +307,27 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                               autoComplete="new-password"
                             />
                           </label>
+                          <label className="field full">
+                            <span>Description</span>
+                            <input
+                              value={editForm.description}
+                              onChange={(event) =>
+                                setEditForm({
+                                  ...editForm,
+                                  description: event.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                          {editForm.passphraseConfirm &&
+                            editForm.passphrase !==
+                              editForm.passphraseConfirm && (
+                              <p className="error full" style={{ margin: 0 }}>
+                                Passphrases do not match.
+                              </p>
+                            )}
                         </div>
-                        <label>
-                          Description
-                          <input
-                            value={editForm.description}
-                            onChange={(event) =>
-                              setEditForm({
-                                ...editForm,
-                                description: event.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        {editForm.passphraseConfirm &&
-                          editForm.passphrase !==
-                            editForm.passphraseConfirm && (
-                            <p className="error">Passphrases do not match.</p>
-                          )}
-                        <div className="actions">
+                        <div className="form-actions">
                           <button
                             type="button"
                             onClick={cancelEdit}
@@ -307,7 +337,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                           </button>
                           <button
                             className="primary"
-                            type="submit"
+                            onClick={() => void saveUser(user.id)}
                             disabled={
                               busy ||
                               !editForm.user_name ||
@@ -320,7 +350,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                             {busy ? 'Updating…' : 'Update & encrypt'}
                           </button>
                         </div>
-                      </form>
+                      </div>
                     </td>
                   </tr>
                 ),
@@ -336,30 +366,81 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
         </table>
       )}
 
-      <div className="row add-user">
-        <input
-          placeholder="user name"
-          value={form.user_name}
-          onChange={(e) => setForm({ ...form, user_name: e.target.value })}
-        />
-        <input
-          placeholder="password"
-          type="password"
-          value={form.password}
-          onChange={(e) => setForm({ ...form, password: e.target.value })}
-        />
-        <input
-          placeholder="master passphrase"
-          type="password"
-          title="One passphrase protects all your DB credentials. Remember it — it cannot be recovered."
-          value={form.passphrase}
-          onChange={(e) => setForm({ ...form, passphrase: e.target.value })}
-        />
-        <input
-          placeholder="description"
-          value={form.description}
-          onChange={(e) => setForm({ ...form, description: e.target.value })}
-        />
+      <div className="section-label">Add database credential</div>
+
+      <div className="form-grid">
+        <label className="field">
+          <span>Username</span>
+          <input
+            placeholder="e.g. 3zbmBbveDMxFE8A.mcp_rw"
+            value={form.user_name}
+            onChange={(e) => setForm({ ...form, user_name: e.target.value })}
+          />
+        </label>
+        <label className="field">
+          <span>Password</span>
+          <div className="password-wrap">
+            <input
+              type={showAddPw ? 'text' : 'password'}
+              placeholder="Database user password"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              className="toggle-visibility"
+              onClick={() => setShowAddPw((s) => !s)}
+              tabIndex={-1}
+              aria-label={showAddPw ? 'Hide password' : 'Show password'}
+            >
+              {showAddPw ? (
+                <EyeOff width={15} height={15} />
+              ) : (
+                <Eye width={15} height={15} />
+              )}
+            </button>
+          </div>
+        </label>
+        <label className="field">
+          <span>Master passphrase</span>
+          <div className="input-with-icon password-wrap">
+            <span className="left-icon">
+              <Key width={14} height={14} />
+            </span>
+            <input
+              type={showAddPass ? 'text' : 'password'}
+              placeholder="Client-side encryption passphrase"
+              value={form.passphrase}
+              onChange={(e) => setForm({ ...form, passphrase: e.target.value })}
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              className="toggle-visibility"
+              onClick={() => setShowAddPass((s) => !s)}
+              tabIndex={-1}
+              aria-label={showAddPass ? 'Hide passphrase' : 'Show passphrase'}
+            >
+              {showAddPass ? (
+                <EyeOff width={15} height={15} />
+              ) : (
+                <Eye width={15} height={15} />
+              )}
+            </button>
+          </div>
+        </label>
+        <label className="field">
+          <span>Description</span>
+          <input
+            placeholder="e.g. Read-only user for MCP server"
+            value={form.description}
+            onChange={(e) => setForm({ ...form, description: e.target.value })}
+          />
+        </label>
+      </div>
+
+      <div className="form-actions">
         <button
           className="primary"
           onClick={() => void addUser()}
@@ -367,13 +448,17 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
             busy || !form.user_name || !form.password || !form.passphrase
           }
         >
-          Add user
+          <Plus width={14} height={14} /> Add user
         </button>
       </div>
-      <p className="muted small">
-        Your master passphrase is never sent to the server — only a derived key
-        is. If you forget it, stored credentials cannot be recovered.
-      </p>
+
+      <div className="warning">
+        <AlertTriangle width={16} height={16} className="warn-icon" />
+        <span>
+          Your master passphrase is never sent to the server — only a derived
+          key is. If you forget it, stored credentials cannot be recovered.
+        </span>
+      </div>
     </div>
   )
 }

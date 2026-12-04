@@ -16,22 +16,30 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from pytidb import TiDBClient
 from pytidb.ext.mcp.crypto import (
+    KEY_LEN,
     SALT_LEN,
     SealedCredential,
     ServerKeyring,
     build_aad,
+    derive_dek,
     deserialize_sealed,
     keyring_from_env,
     open_check_blob,
     open_credential,
+    open_credential_with_dek,
     seal_check_blob,
     seal_credential,
     serialize_sealed,
+    unwrap_dek,
+    wrap_dek,
+    zeroize,
 )
 
 log = logging.getLogger("yomo_mcp_server.store")
@@ -48,9 +56,146 @@ _NONCE_LEN = 12
 #: Columns added by ``docs/ddl/migrations/001_credential_v2.sql``.
 _V2_COLUMNS = ("cred_key_version", "hkdf_salt", "aes_nonce", "ciphertext")
 
+#: Default idle TTL (seconds) for an unlock before its DEKs are dropped.
+DEFAULT_DEK_TTL_SECONDS = 1800
+
+#: Environment override for the unlock idle TTL, in seconds.
+DEK_TTL_ENV = "YOMO_MCP_DEK_TTL_SECONDS"
+
+
+def default_unlock_ttl_seconds() -> int:
+    """Return the configured unlock idle TTL, in seconds."""
+    return int(os.getenv(DEK_TTL_ENV, DEFAULT_DEK_TTL_SECONDS))
+
 
 class CredentialLockedError(RuntimeError):
-    """A v2 credential was requested without the ``K_user`` needed to open it."""
+    """A v2 credential was requested without an unlock for its owner."""
+
+
+@dataclass
+class _UnlockSession:
+    """One user's live unlock: a per-unlock wrapping key and their wrapped DEKs."""
+
+    kek: bytearray  # 32-byte random key, generated per unlock -- never K_server
+    entries: dict[int, tuple[bytearray, int]]  # cred_id -> (wrapped_dek, version)
+    expires_at: float
+
+
+class UnlockStore:
+    """Process-wide, RAM-only store of unlocked per-credential ``DEK`` values.
+
+    An unlock derives each of the owner's DEKs once and immediately re-wraps it
+    under a **fresh random key** (the session ``kek``) generated for that unlock
+    -- never ``K_server`` and never persisted.  Both the ``kek`` and the wrapped
+    DEKs live only in this process's memory, keyed by ``sub`` so one user's
+    unlock can never satisfy another's request, and are zeroized when their idle
+    TTL lapses, on :meth:`lock` / :meth:`clear`, or at process exit.
+    """
+
+    def __init__(self, ttl_seconds: Optional[float] = None):
+        if ttl_seconds is None:
+            ttl_seconds = float(default_unlock_ttl_seconds())
+        self._ttl = max(0.0, float(ttl_seconds))
+        self._sessions: dict[str, _UnlockSession] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def ttl_seconds(self) -> float:
+        """The idle TTL applied to each unlock, in seconds."""
+        return self._ttl
+
+    def put_session(
+        self,
+        sub: str,
+        *,
+        kek: bytes,
+        entries: dict[int, tuple[bytes, int]],
+        ttl_seconds: Optional[float] = None,
+    ) -> None:
+        """Install (replacing any previous) the unlock session for ``sub``."""
+        ttl = self._ttl if ttl_seconds is None else max(0.0, float(ttl_seconds))
+        session = _UnlockSession(
+            kek=bytearray(kek),
+            entries={
+                int(cred_id): (bytearray(wrapped), int(version))
+                for cred_id, (wrapped, version) in entries.items()
+            },
+            expires_at=time.monotonic() + ttl,
+        )
+        with self._lock:
+            self._drop(sub)
+            self._sessions[sub] = session
+
+    def get_dek(self, sub: str, cred_id: int, key_version: int) -> Optional[bytearray]:
+        """Return a live DEK for one of ``sub``'s credentials, unwrapping on demand.
+
+        Returns a freshly allocated :class:`bytearray` the caller must zeroize
+        after use, or ``None`` when there is no live unlock for that credential.
+        A successful read refreshes the session's idle deadline.
+        """
+        with self._lock:
+            session = self._sessions.get(sub)
+            if session is None:
+                return None
+            if time.monotonic() >= session.expires_at:
+                self._drop(sub)
+                return None
+            entry = session.entries.get(int(cred_id))
+            if entry is None or entry[1] != key_version:
+                return None
+            wrapped, version = entry
+            try:
+                dek = bytearray(
+                    unwrap_dek(
+                        wrapped=wrapped,
+                        kek=session.kek,
+                        sub=sub,
+                        cred_id=cred_id,
+                        key_version=version,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - a bad entry just misses
+                log.warning("failed to unwrap DEK for cred %s: %s", cred_id, exc)
+                return None
+            session.expires_at = time.monotonic() + self._ttl
+            return dek
+
+    def lock(self, sub: str) -> None:
+        """Drop and zeroize ``sub``'s unlock session, if any."""
+        with self._lock:
+            self._drop(sub)
+
+    def evict_expired(self) -> int:
+        """Drop and zeroize every expired session; returns how many were removed."""
+        now = time.monotonic()
+        with self._lock:
+            expired = [s for s, x in self._sessions.items() if now >= x.expires_at]
+            for sub in expired:
+                self._drop(sub)
+        return len(expired)
+
+    def clear(self) -> None:
+        """Zeroize and drop every session (process shutdown)."""
+        with self._lock:
+            for sub in list(self._sessions):
+                self._drop(sub)
+
+    def _drop(self, sub: str) -> None:
+        session = self._sessions.pop(sub, None)
+        if session is None:
+            return
+        zeroize(session.kek)
+        for wrapped, _version in session.entries.values():
+            zeroize(wrapped)
+
+
+#: Process-wide instance shared by every :class:`MetaStore` and the unlock route.
+_UNLOCK_STORE = UnlockStore()
+
+
+def get_unlock_store() -> UnlockStore:
+    """Return the process-wide, RAM-only unlock store."""
+    return _UNLOCK_STORE
 
 
 class CredentialCipher:
@@ -145,10 +290,14 @@ class MetaStore:
         client: TiDBClient,
         cipher: CredentialCipher,
         keyring: Optional[ServerKeyring] = None,
+        unlock_store: Optional[UnlockStore] = None,
     ):
         self._client = client
         self._cipher = cipher
         self._keyring = keyring if keyring is not None else keyring_from_env()
+        self._unlock_store = (
+            unlock_store if unlock_store is not None else get_unlock_store()
+        )
         self._v2_ready: Optional[bool] = None
 
     def _supports_v2(self) -> bool:
@@ -226,9 +375,10 @@ class MetaStore:
         """Resolve a database user id into the info needed to connect.
 
         Reads both storage formats: legacy v1 blobs (sealed with the single
-        static key) and v2 split-key envelopes.  A v2 row needs ``k_user``;
-        without it this raises :class:`CredentialLockedError` so the caller can
-        prompt for an unlock.
+        static key) and v2 split-key envelopes.  A v2 row is opened with an
+        explicit ``k_user`` when given, otherwise from the DEK cache / a shared
+        unlock record; if neither is available it raises
+        :class:`CredentialLockedError` so the caller can prompt for an unlock.
         """
         v2_cols = (
             "u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
@@ -258,28 +408,42 @@ class MetaStore:
         )
 
     def _open_password(self, row: dict, k_user: Optional[bytes]) -> str:
-        """Open a credential row, dispatching on its storage format."""
+        """Open a credential row, dispatching on its storage format.
+
+        A v2 row is opened with an explicitly supplied ``k_user`` (the admin
+        write path) or, on the MCP read path, with the DEK held in this process's
+        :class:`UnlockStore` from the owner's last unlock; without either the row
+        stays locked.
+        """
         ciphertext = row.get("ciphertext")
         if not ciphertext:
             # Legacy v1 row, sealed with the single static key.
             return self._cipher.decrypt(row["masked_credentials"])
-        if k_user is None:
-            raise CredentialLockedError(
-                f"credential {row['user_id']} uses the split-key envelope and "
-                "needs K_user to unlock"
-            )
+
         sealed = SealedCredential(
             key_version=int(row["cred_key_version"]),
             hkdf_salt=bytes(row["hkdf_salt"]),
             aes_nonce=bytes(row["aes_nonce"]),
             ciphertext=bytes(ciphertext),
         )
-        return open_credential(
-            sealed,
-            k_user=k_user,
-            keyring=self._keyring,
-            aad=self._row_aad(row),
-        ).decode("utf-8")
+        aad = self._row_aad(row)
+
+        if k_user is not None:
+            return open_credential(
+                sealed, k_user=k_user, keyring=self._keyring, aad=aad
+            ).decode("utf-8")
+
+        dek = self._unlock_store.get_dek(
+            row["sub"], int(row["user_id"]), sealed.key_version
+        )
+        if dek is None:
+            raise CredentialLockedError(
+                f"credential {row['user_id']} is locked; unlock it first"
+            )
+        try:
+            return open_credential_with_dek(sealed, dek=dek, aad=aad).decode("utf-8")
+        finally:
+            zeroize(dek)
 
     @staticmethod
     def _row_aad(row: dict) -> bytes:
@@ -609,3 +773,54 @@ class MetaStore:
                 {"id": user_id},
                 raise_error=True,
             )
+
+    # Unlock (RAM-only) ------------------------------------------------------
+
+    def list_credential_envelopes(self, sub: str) -> list[dict]:
+        """List the v2 credential envelopes owned by ``sub`` (id/version/salt)."""
+        self._require_v2()
+        return self._client.query(
+            "SELECT u.id AS user_id, u.cred_key_version, u.hkdf_salt "
+            "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
+            "WHERE c.sub = :sub AND u.ciphertext IS NOT NULL",
+            {"sub": sub},
+        ).to_list()
+
+    def unlock(
+        self, sub: str, k_user: bytes, *, ttl_seconds: Optional[float] = None
+    ) -> int:
+        """Derive and cache, in memory only, the DEKs for ``sub``'s credentials.
+
+        ``K_user`` is used only long enough to derive each DEK and is never
+        stored.  Every DEK is immediately re-wrapped under a fresh random key
+        generated for this unlock (never ``K_server``) and held in the
+        process-wide :class:`UnlockStore`.  Returns how many were unlocked.
+        """
+        self._require_v2()
+        kek = os.urandom(KEY_LEN)
+        entries: dict[int, tuple[bytes, int]] = {}
+        for row in self.list_credential_envelopes(sub):
+            version = int(row["cred_key_version"])
+            try:
+                k_server = self._keyring.key_for(version)
+            except KeyError as exc:
+                log.warning("cannot unlock credential %s: %s", row["user_id"], exc)
+                continue
+            dek = bytearray(
+                derive_dek(k_user, k_server, bytes(row["hkdf_salt"]), version)
+            )
+            try:
+                wrapped = wrap_dek(
+                    dek=dek,
+                    kek=kek,
+                    sub=sub,
+                    cred_id=row["user_id"],
+                    key_version=version,
+                )
+            finally:
+                zeroize(dek)
+            entries[int(row["user_id"])] = (wrapped, version)
+        self._unlock_store.put_session(
+            sub, kek=kek, entries=entries, ttl_seconds=ttl_seconds
+        )
+        return len(entries)
