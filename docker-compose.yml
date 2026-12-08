@@ -1,7 +1,7 @@
 # Start the yomo MCP server (SSE transport) with Docker Compose.
 #
 #   1. Apply the meta schema first (see docs/ddl/yomo_mcp_meta.sql).
-#   2. Put the meta DB connection + credential key in a project-root `.env`.
+#   2. Put the meta DB connection + server key (K_SERVER_V1) in a project-root `.env`.
 #   3. docker compose up -d --build
 #
 # Compose auto-reads the `.env` file in this directory for ${...} interpolation,
@@ -27,10 +27,6 @@ services:
       TIDB_USERNAME: ${TIDB_USERNAME:-root}
       TIDB_PASSWORD: ${TIDB_PASSWORD:-}
       YOMO_MCP_META_DATABASE: ${YOMO_MCP_META_DATABASE:-yomo_mcp_meta}
-      # Must stay fixed across the server and `yomo-mcp-admin`, or stored
-      # credentials can no longer be decrypted. Generate with:
-      #   openssl rand -base64 32
-      YOMO_MCP_CREDENTIAL_KEY: ${YOMO_MCP_CREDENTIAL_KEY:?set YOMO_MCP_CREDENTIAL_KEY in .env}
       # --- OAuth 2.0 auth for SSE (this server is an RFC 9728 resource server) ---
       # Setting YOMO_MCP_RESOURCE_URL enables auth: use this server's public URL
       # WITHOUT the /sse path. Leave empty to run unauthenticated (dev only).

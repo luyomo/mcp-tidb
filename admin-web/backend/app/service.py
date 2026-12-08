@@ -11,7 +11,7 @@ import logging
 from typing import Any
 
 from pytidb import TiDBClient
-from pytidb.ext.mcp.store import CredentialCipher, MetaStore, connect_meta_client
+from pytidb.ext.mcp.store import MetaStore, connect_meta_client
 
 log = logging.getLogger("mcp_admin.service")
 
@@ -33,7 +33,7 @@ class AdminService:
 
     def __init__(self) -> None:
         self._client = connect_meta_client()
-        self._meta = MetaStore(self._client, CredentialCipher())
+        self._meta = MetaStore(self._client)
 
     def close(self) -> None:
         self._client.disconnect()
@@ -282,7 +282,6 @@ class AdminService:
             self._meta.update_connection_user(
                 user_id,
                 user_name=new_name,
-                password=None,
                 description=new_description,
             )
         updated = self._meta.get_connection_user(user_id)

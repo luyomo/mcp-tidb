@@ -22,7 +22,6 @@ from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN
 from pytidb.ext.mcp import auth as mcp_auth
 from pytidb.ext.mcp.crypto import KEY_LEN
 from pytidb.ext.mcp.store import (
-    CredentialCipher,
     MetaStore,
     connect_meta_client,
     get_unlock_store,
@@ -214,7 +213,7 @@ async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
     try:
         log.info("Connecting to meta database...")
         meta_client = connect_meta_client()
-        meta = MetaStore(meta_client, CredentialCipher())
+        meta = MetaStore(meta_client)
         registry = ConnectionRegistry(meta)
         yield AppContext(meta=meta, registry=registry)
     except Exception as e:
@@ -372,7 +371,7 @@ async def unlock_route(request: Request) -> Response:
 
     meta_client = connect_meta_client()
     try:
-        meta = MetaStore(meta_client, CredentialCipher())
+        meta = MetaStore(meta_client)
         count = meta.unlock(sub, k_user)
     except Exception as e:  # noqa: BLE001 - never leak internals to the caller
         log.error("unlock failed for %s: %s", sub, e)

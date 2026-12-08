@@ -1,14 +1,10 @@
 """Temporary admin CLI for the MCP meta database.
 
 Registers database connection profiles and their credentials into the meta
-tables read by the MCP server (see ``docs/ddl/yomo_mcp_meta.sql``).  Two storage
-formats are supported:
-
-* legacy (v1): the password is sealed with AES-256-GCM under the single static
-  key ``YOMO_MCP_CREDENTIAL_KEY``;
-* split-key (v2): the password is sealed under a per-record DEK derived from the
-  operator's master passphrase (``K_user``, via Argon2id) and the versioned
-  server key (``K_server``).  Pass ``--split-key`` to use it.
+tables read by the MCP server (see ``docs/ddl/yomo_mcp_meta.sql``).  Each
+password is sealed under a per-record DEK derived from the operator's master
+passphrase (``K_user``, via Argon2id) and the versioned server key
+(``K_server``).
 
 Every credential is verified with a live connection test before it is saved.
 
@@ -18,10 +14,6 @@ Usage:
     yomo-mcp-admin register    # create a profile + its database user
     yomo-mcp-admin add-user    # add a database user to a profile
     yomo-mcp-admin list        # show what is stored
-
-    # seal a credential with the split-key envelope (prompts for the passphrase)
-    yomo-mcp-admin register --split-key
-    yomo-mcp-admin add-user --split-key
 """
 
 from __future__ import annotations
@@ -33,14 +25,14 @@ import click
 
 from pytidb import TiDBClient
 from pytidb.ext.mcp.crypto import derive_k_user, keyring_from_env, zeroize
-from pytidb.ext.mcp.store import CredentialCipher, MetaStore, connect_meta_client
+from pytidb.ext.mcp.store import MetaStore, connect_meta_client
 
 
 @contextmanager
 def _meta_store() -> Iterator[MetaStore]:
     client = connect_meta_client()
     try:
-        yield MetaStore(client, CredentialCipher(), keyring_from_env())
+        yield MetaStore(client, keyring_from_env())
     finally:
         client.disconnect()
 
@@ -102,12 +94,6 @@ def main() -> None:
     confirmation_prompt=True,
 )
 @click.option("--user-description", prompt="User description", default="")
-@click.option(
-    "--split-key",
-    is_flag=True,
-    help="Seal the credential with the v2 split-key envelope "
-    "(prompts for the master passphrase).",
-)
 def register(
     sub: str,
     db_name: str,
@@ -118,7 +104,6 @@ def register(
     user_name: str,
     password: str,
     user_description: str,
-    split_key: bool,
 ) -> None:
     """Create a connection profile and its database user, after a successful test."""
     _test_connection(endpoint, port, user_name, password, db_name)
@@ -131,22 +116,14 @@ def register(
             port=port,
             description=description,
         )
-        if split_key:
-            k_user = _prompt_k_user(meta, sub)
-            user_id = meta.insert_connection_user_v2(
-                pt_id=db_id,
-                user_name=user_name,
-                password=password,
-                k_user=k_user,
-                description=user_description,
-            )
-        else:
-            user_id = meta.insert_connection_user(
-                pt_id=db_id,
-                user_name=user_name,
-                password=password,
-                description=user_description,
-            )
+        k_user = _prompt_k_user(meta, sub)
+        user_id = meta.insert_connection_user_v2(
+            pt_id=db_id,
+            user_name=user_name,
+            password=password,
+            k_user=k_user,
+            description=user_description,
+        )
     click.secho(
         f"Saved: connection profile id={db_id}, database user id={user_id}",
         fg="green",
@@ -163,18 +140,11 @@ def register(
     confirmation_prompt=True,
 )
 @click.option("--description", prompt="User description", default="")
-@click.option(
-    "--split-key",
-    is_flag=True,
-    help="Seal the credential with the v2 split-key envelope "
-    "(prompts for the master passphrase).",
-)
 def add_user(
     db_id: int,
     user_name: str,
     password: str,
     description: str,
-    split_key: bool,
 ) -> None:
     """Add a database user (credential) to an existing connection profile."""
     with _meta_store() as meta:
@@ -188,22 +158,14 @@ def add_user(
             password,
             profile["db_name"],
         )
-        if split_key:
-            k_user = _prompt_k_user(meta, profile["sub"])
-            user_id = meta.insert_connection_user_v2(
-                pt_id=db_id,
-                user_name=user_name,
-                password=password,
-                k_user=k_user,
-                description=description,
-            )
-        else:
-            user_id = meta.insert_connection_user(
-                pt_id=db_id,
-                user_name=user_name,
-                password=password,
-                description=description,
-            )
+        k_user = _prompt_k_user(meta, profile["sub"])
+        user_id = meta.insert_connection_user_v2(
+            pt_id=db_id,
+            user_name=user_name,
+            password=password,
+            k_user=k_user,
+            description=description,
+        )
     click.secho(
         f"Saved: database user id={user_id} for connection profile id={db_id}",
         fg="green",

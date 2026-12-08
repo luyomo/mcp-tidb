@@ -14,8 +14,7 @@ leak of the meta database (ciphertext + public parameters) nor a leak of one
 secret is enough to recover a stored password.
 
 This module holds only the pure primitives; persistence lives in
-``pytidb.ext.mcp.store``.  Legacy single-key blobs (``YOMO_MCP_CREDENTIAL_KEY``)
-are still read by :class:`pytidb.ext.mcp.store.CredentialCipher`.
+``pytidb.ext.mcp.store``.
 """
 
 from __future__ import annotations

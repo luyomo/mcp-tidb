@@ -13,13 +13,12 @@ stored credentials, so tools can open a connection on the user's behalf.
 
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Optional
 
 from pytidb import TiDBClient
 from pytidb.ext.mcp.crypto import (
@@ -46,15 +45,6 @@ log = logging.getLogger("yomo_mcp_server.store")
 
 #: Database holding the meta tables.  Overridable with ``YOMO_MCP_META_DATABASE``.
 DEFAULT_META_DATABASE = "yomo_mcp_meta"
-
-#: Environment variable holding the base64-encoded AES-256 key.
-CREDENTIAL_KEY_ENV = "YOMO_MCP_CREDENTIAL_KEY"
-
-#: Nonce length used by :class:`CredentialCipher` (AES-GCM).
-_NONCE_LEN = 12
-
-#: Columns added by ``docs/ddl/migrations/001_credential_v2.sql``.
-_V2_COLUMNS = ("cred_key_version", "hkdf_salt", "aes_nonce", "ciphertext")
 
 #: Default idle TTL (seconds) for an unlock before its DEKs are dropped.
 DEFAULT_DEK_TTL_SECONDS = 1800
@@ -198,50 +188,6 @@ def get_unlock_store() -> UnlockStore:
     return _UNLOCK_STORE
 
 
-class CredentialCipher:
-    """Decrypt credentials stored in ``connection_users.masked_credentials``.
-
-    Credentials are sealed with AES-256-GCM.  The key is a base64-encoded
-    32-byte value read from :data:`CREDENTIAL_KEY_ENV`; a sealed value is the
-    base64 encoding of ``nonce(12 bytes) || ciphertext+tag``.
-    """
-
-    def __init__(self, key_b64: Optional[str] = None):
-        key_b64 = key_b64 or os.getenv(CREDENTIAL_KEY_ENV)
-        self._key: Optional[bytes] = None
-        if key_b64:
-            self._key = base64.b64decode(key_b64)
-            if len(self._key) != 32:
-                raise ValueError(
-                    f"{CREDENTIAL_KEY_ENV} must decode to 32 bytes for AES-256-GCM"
-                )
-
-    def decrypt(self, sealed: Any) -> str:
-        """Return the plaintext secret for a sealed value from the meta table."""
-        if self._key is None:
-            raise RuntimeError(
-                f"{CREDENTIAL_KEY_ENV} is not set; cannot decrypt stored credentials"
-            )
-        # Lazy import keeps `cryptography` an optional runtime dependency.
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        raw = base64.b64decode(sealed)
-        nonce, ciphertext = raw[:_NONCE_LEN], raw[_NONCE_LEN:]
-        return AESGCM(self._key).decrypt(nonce, ciphertext, None).decode("utf-8")
-
-    def encrypt(self, plaintext: str) -> str:
-        """Seal a plaintext secret into the format expected by :meth:`decrypt`."""
-        if self._key is None:
-            raise RuntimeError(
-                f"{CREDENTIAL_KEY_ENV} is not set; cannot encrypt credentials"
-            )
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        nonce = os.urandom(_NONCE_LEN)
-        ciphertext = AESGCM(self._key).encrypt(nonce, plaintext.encode("utf-8"), None)
-        return base64.b64encode(nonce + ciphertext).decode("ascii")
-
-
 def connect_meta_client() -> TiDBClient:
     """Open a client on the meta database using the standard ``TIDB_*`` env vars.
 
@@ -288,44 +234,14 @@ class MetaStore:
     def __init__(
         self,
         client: TiDBClient,
-        cipher: CredentialCipher,
         keyring: Optional[ServerKeyring] = None,
         unlock_store: Optional[UnlockStore] = None,
     ):
         self._client = client
-        self._cipher = cipher
         self._keyring = keyring if keyring is not None else keyring_from_env()
         self._unlock_store = (
             unlock_store if unlock_store is not None else get_unlock_store()
         )
-        self._v2_ready: Optional[bool] = None
-
-    def _supports_v2(self) -> bool:
-        """Whether the split-key envelope columns exist (migration 001 applied).
-
-        Cached, so an un-migrated database keeps working on the legacy path
-        instead of failing every read.
-        """
-        if self._v2_ready is None:
-            placeholders = ", ".join(f":c{i}" for i in range(len(_V2_COLUMNS)))
-            params = {f"c{i}": name for i, name in enumerate(_V2_COLUMNS)}
-            rows = self._client.query(
-                "SELECT COUNT(*) AS n FROM information_schema.columns "
-                "WHERE table_schema = DATABASE() "
-                "AND table_name = 'connection_users' "
-                f"AND column_name IN ({placeholders})",
-                params,
-            ).to_list()
-            found = int(rows[0]["n"]) if rows else 0
-            self._v2_ready = found == len(_V2_COLUMNS)
-        return self._v2_ready
-
-    def _require_v2(self) -> None:
-        if not self._supports_v2():
-            raise RuntimeError(
-                "split-key credential storage requires the schema migration "
-                "docs/ddl/migrations/001_credential_v2.sql"
-            )
 
     def list_connections(self, sub: Optional[str] = None) -> list[dict]:
         """List connection profiles, optionally filtered to one owner (``sub``)."""
@@ -374,20 +290,13 @@ class MetaStore:
     ) -> TargetConnection:
         """Resolve a database user id into the info needed to connect.
 
-        Reads both storage formats: legacy v1 blobs (sealed with the single
-        static key) and v2 split-key envelopes.  A v2 row is opened with an
-        explicit ``k_user`` when given, otherwise from the DEK cache / a shared
-        unlock record; if neither is available it raises
+        The row is opened with an explicit ``k_user`` when given, otherwise from
+        the DEK cache / a shared unlock record; if neither is available it raises
         :class:`CredentialLockedError` so the caller can prompt for an unlock.
         """
-        v2_cols = (
-            "u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
-            if self._supports_v2()
-            else ""
-        )
         rows = self._client.query(
-            "SELECT u.id AS user_id, u.pt_id, u.user_name, u.masked_credentials, "
-            f"       {v2_cols}"
+            "SELECT u.id AS user_id, u.pt_id, u.user_name, "
+            "       u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
             "       c.sub, c.endpoint, c.port, c.db_name, c.db_type "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
             "WHERE u.id = :user_id",
@@ -408,23 +317,18 @@ class MetaStore:
         )
 
     def _open_password(self, row: dict, k_user: Optional[bytes]) -> str:
-        """Open a credential row, dispatching on its storage format.
+        """Open a credential row.
 
-        A v2 row is opened with an explicitly supplied ``k_user`` (the admin
-        write path) or, on the MCP read path, with the DEK held in this process's
+        The row is opened with an explicitly supplied ``k_user`` (the admin write
+        path) or, on the MCP read path, with the DEK held in this process's
         :class:`UnlockStore` from the owner's last unlock; without either the row
         stays locked.
         """
-        ciphertext = row.get("ciphertext")
-        if not ciphertext:
-            # Legacy v1 row, sealed with the single static key.
-            return self._cipher.decrypt(row["masked_credentials"])
-
         sealed = SealedCredential(
             key_version=int(row["cred_key_version"]),
             hkdf_salt=bytes(row["hkdf_salt"]),
             aes_nonce=bytes(row["aes_nonce"]),
-            ciphertext=bytes(ciphertext),
+            ciphertext=bytes(row["ciphertext"]),
         )
         aad = self._row_aad(row)
 
@@ -484,30 +388,6 @@ class MetaStore:
                     "description": description,
                     "endpoint": endpoint,
                     "port": port,
-                },
-                raise_error=True,
-            )
-            return int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
-
-    def insert_connection_user(
-        self,
-        *,
-        pt_id: int,
-        user_name: str,
-        password: str,
-        description: str = "",
-    ) -> int:
-        """Seal ``password`` and insert a database user, returning its new id."""
-        with self._client.session():
-            self._client.execute(
-                "INSERT INTO connection_users "
-                "(pt_id, user_name, masked_credentials, description) "
-                "VALUES (:pt_id, :user_name, :masked_credentials, :description)",
-                {
-                    "pt_id": pt_id,
-                    "user_name": user_name,
-                    "masked_credentials": self._cipher.encrypt(password),
-                    "description": description,
                 },
                 raise_error=True,
             )
@@ -578,7 +458,6 @@ class MetaStore:
         and its ciphertext written in a second statement inside the same
         transaction.
         """
-        self._require_v2()
         profile = self.get_connection(pt_id)
         if profile is None:
             raise ValueError(f"No connection profile with id {pt_id}")
@@ -637,7 +516,6 @@ class MetaStore:
         key_version: Optional[int] = None,
     ) -> None:
         """Re-seal an existing database user with a fresh v2 envelope."""
-        self._require_v2()
         profile = self.get_connection_user_profile(user_id)
         if profile is None:
             raise ValueError(f"No database user with id {user_id}")
@@ -741,29 +619,16 @@ class MetaStore:
         user_id: int,
         *,
         user_name: str,
-        password: Optional[str] = None,
         description: str = "",
     ) -> None:
-        """Update a database user. ``password`` is left untouched when ``None``."""
-        params: dict[str, Any] = {
-            "id": user_id,
-            "user_name": user_name,
-            "description": description,
-        }
-        if password is None:
-            sql = (
-                "UPDATE connection_users SET user_name = :user_name, "
-                "description = :description WHERE id = :id"
-            )
-        else:
-            sql = (
-                "UPDATE connection_users SET user_name = :user_name, "
-                "masked_credentials = :masked_credentials, "
-                "description = :description WHERE id = :id"
-            )
-            params["masked_credentials"] = self._cipher.encrypt(password)
+        """Update a database user's name/description (the password is unchanged)."""
         with self._client.session():
-            self._client.execute(sql, params, raise_error=True)
+            self._client.execute(
+                "UPDATE connection_users SET user_name = :user_name, "
+                "description = :description WHERE id = :id",
+                {"id": user_id, "user_name": user_name, "description": description},
+                raise_error=True,
+            )
 
     def delete_connection_user(self, user_id: int) -> None:
         """Delete a database user (credential) row."""
@@ -778,7 +643,6 @@ class MetaStore:
 
     def list_credential_envelopes(self, sub: str) -> list[dict]:
         """List the v2 credential envelopes owned by ``sub`` (id/version/salt)."""
-        self._require_v2()
         return self._client.query(
             "SELECT u.id AS user_id, u.cred_key_version, u.hkdf_salt "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
@@ -796,7 +660,6 @@ class MetaStore:
         generated for this unlock (never ``K_server``) and held in the
         process-wide :class:`UnlockStore`.  Returns how many were unlocked.
         """
-        self._require_v2()
         kek = os.urandom(KEY_LEN)
         entries: dict[int, tuple[bytes, int]] = {}
         for row in self.list_credential_envelopes(sub):
