@@ -131,7 +131,7 @@ flowchart TB
 
     subgraph Z2["Zone 2: Central Credential & Auth Hub (EKS)"]
         SM["AWS Secrets Manager<br/>(via IRSA / Pod Identity)<br/>K_server (V1, V2, …)"]
-        INNER["Inner Layer (User-Bound)<br/>HKDF-SHA256 → DEK → AES-256-GCM<br/>C_inner + inner AAD"]
+        INNER["Inner Layer (User-Bound)<br/>HKDF-SHA256 → K_inner → AES-256-GCM<br/>C_inner + inner AAD"]
         OUTER["Outer Layer (Server-Key)<br/>AES-256-GCM under K_server<br/>C_outer + outer AAD + key_version"]
         KU -->|"Sent over TLS on save/unlock<br/>kept in RAM only · never persisted"| INNER
         INNER --> OUTER
@@ -149,8 +149,6 @@ flowchart TB
     MEM -->|"TLS DB connection"| Z5[("Zone 5: Target Databases")]
 ```
 
-The sealed blob in the meta database is the only credential material persisted at rest—the database password, the master passphrase, and K_user are never written to disk or logs (only the non-secret argon2_salt, non-secret connection metadata, and the sealed blob are stored).
-
 The sealed blob in the meta database is the only credential material persisted at rest—the database password, the master passphrase, and `K_user` are never written to disk or logs (only the non-secret `argon2_salt`, non-secret connection metadata, and the sealed blob are stored).
 
 * **Two-layer encryption with separate rotation paths.**
@@ -167,8 +165,9 @@ A forgotten master passphrase cannot be recovered—re-register the credential t
 <!--
 TODO (not yet implemented) — Deployment hardening with EKS + IRSA + KMS.
 
-Plan for holding the wrapping key outside the app. Supersedes the RAM-only,
-per-unlock KEK described in §4 above.
+Plan for holding the wrapping key outside the app. Supersedes today's
+env-based `K_server` (the outer-layer key, `K_SERVER_V*`) and the per-unlock
+wrapping key held only in the MCP process' memory.
 
 - Host the MCP server on EKS with no workstation access: no SSH/SSM to nodes and
   no `kubectl exec/attach` for normal users (break-glass only, audited); block
@@ -177,10 +176,10 @@ per-unlock KEK described in §4 above.
   credentials. Pin the trust to the exact namespace:serviceaccount (`sub`) and
   `aud=sts.amazonaws.com`; scope the role to one KMS key and only
   Encrypt/Decrypt (never CreateGrant / ReEncrypt* / ScheduleKeyDeletion).
-- Use a non-exportable KMS key as the KEK: store `kms:Encrypt(DEK)` with
-  `EncryptionContext {sub, cred_id, version}` (the same fields as the AAD), and
-  on reconnect call `kms:Decrypt -> DEK -> decrypt the password`, then release
-  the key. `K_user` still gates the unlock (user passphrase).
+- Use a non-exportable KMS key as the outer `K_server`: store `kms:Encrypt(C_inner)`
+  with `EncryptionContext {sub, cred_id, version}` (the same fields as the outer
+  AAD), and on reconnect call `kms:Decrypt -> C_inner -> decrypt the password`,
+  then release the key. `K_user` still gates the unlock (user passphrase).
 - Enforce the EncryptionContext in the key/IAM policy; enable key rotation,
   CloudTrail data events for Decrypt, and MFA-gated key deletion.
 - Bind decryption to the end user's session (Pod Identity session tags or a

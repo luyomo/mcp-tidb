@@ -6,11 +6,11 @@ credentials that the yomo MCP server reads from its meta schema
 
 It replaces the interim `yomo-mcp-admin` CLI: register / edit / delete connection
 profiles and their credentials, with a live connection test before anything is
-persisted. Credentials are sealed with the same split-key (v2) envelope cipher
+persisted. Credentials are sealed with the same two-layer envelope cipher
 (`K_SERVER_V1` / `ACTIVE_SERVER_KEY_VERSION`) as the MCP server.
 
 It also proxies the MCP server's `/unlock` endpoint: after a restart the MCP
-server holds no DEK in memory, so the SPA sends the client-derived `K_user`
+server holds no inner key in memory, so the SPA sends the client-derived `K_user`
 through `POST /api/unlock` (this backend) to `POST /unlock` (the MCP server),
 replaying the caller's own access token so the browser never talks to the MCP
 origin directly.

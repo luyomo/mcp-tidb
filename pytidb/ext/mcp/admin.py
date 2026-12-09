@@ -2,9 +2,9 @@
 
 Registers database connection profiles and their credentials into the meta
 tables read by the MCP server (see ``docs/ddl/yomo_mcp_meta.sql``).  Each
-password is sealed under a per-record DEK derived from the operator's master
-passphrase (``K_user``, via Argon2id) and the versioned server key
-(``K_server``).
+password is sealed with the two-layer envelope: an inner layer bound to the
+operator's master passphrase (``K_user``, via Argon2id) is wrapped by an outer
+layer under the versioned server key (``K_server``).
 
 Every credential is verified with a live connection test before it is saved.
 
@@ -14,6 +14,7 @@ Usage:
     yomo-mcp-admin register    # create a profile + its database user
     yomo-mcp-admin add-user    # add a database user to a profile
     yomo-mcp-admin list        # show what is stored
+    yomo-mcp-admin rewrap      # rotate K_server across rows (no passphrase)
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ def _prompt_k_user(meta: MetaStore, sub: str) -> bytes:
 
     The passphrase is never sent anywhere: it is turned into ``K_user`` with
     Argon2id here, on the operator's machine, and only ``K_user`` is used to
-    derive the ``DEK`` that seals the credential.
+    seal the credential's inner layer.
     """
     passphrase = click.prompt(
         "Master passphrase", hide_input=True, confirmation_prompt=True
@@ -190,9 +191,25 @@ def list_cmd(sub: str | None) -> None:
             for user in meta.list_connection_users(conn["id"]):
                 click.echo(
                     f"    - user id={user['id']} user_name={user['user_name']} "
-                    f"credentials={user['masked_credentials']} "
                     f"{user['description'] or ''}".rstrip()
                 )
+
+
+@main.command("rewrap")
+@click.option("--to-version", type=int, required=True, help="Target K_server version")
+@click.option("--sub", default=None, help="Only re-wrap this owner's credentials")
+def rewrap(to_version: int, sub: str | None) -> None:
+    """Re-wrap credentials under a new ``K_server`` version.
+
+    Passphrase-free rotation: only the outer layer is rewritten, so both the old
+    and the target version must be configured (``K_SERVER_V<old>`` /
+    ``K_SERVER_V<to-version>``).
+    """
+    with _meta_store() as meta:
+        count = meta.rewrap_all(to_version=to_version, sub=sub)
+    click.secho(
+        f"Re-wrapped {count} credential(s) to K_server V{to_version}.", fg="green"
+    )
 
 
 if __name__ == "__main__":

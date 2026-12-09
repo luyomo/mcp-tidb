@@ -205,11 +205,37 @@ class AppContext:
     registry: ConnectionRegistry
 
 
+#: How often the background sweeper drops expired unlock sessions, in seconds.
+UNLOCK_SWEEP_INTERVAL_SECONDS = 30
+
+
+def _start_unlock_sweeper() -> threading.Event:
+    """Start a daemon that drops expired unlock sessions, returning its stop flag.
+
+    The unlock store also enforces its deadline lazily on every read, but the
+    sweeper makes the auto-lock happen on time (and zeroizes the keys) even when
+    nobody touches the credentials in between.
+    """
+    stop = threading.Event()
+    store = get_unlock_store()
+
+    def _sweep() -> None:
+        while not stop.wait(UNLOCK_SWEEP_INTERVAL_SECONDS):
+            try:
+                store.evict_expired()
+            except Exception as exc:  # noqa: BLE001 - never kill the sweeper
+                log.warning("unlock sweeper failed: %s", exc)
+
+    threading.Thread(target=_sweep, name="unlock-sweeper", daemon=True).start()
+    return stop
+
+
 @asynccontextmanager
 async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
     meta_client = None
     meta = None
     registry = None
+    sweeper_stop = _start_unlock_sweeper()
     try:
         log.info("Connecting to meta database...")
         meta_client = connect_meta_client()
@@ -220,6 +246,7 @@ async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
         log.error(f"Failed to connect to meta database: {e}")
         raise e
     finally:
+        sweeper_stop.set()
         if registry:
             registry.close_all()
         if meta_client:
@@ -324,10 +351,14 @@ via the `<db_name>.<table_name>` syntax.
 #
 # The MCP server runs as a separate process from the admin API and has no
 # passphrase of its own, so a user delivers ``K_user`` here once: the server
-# derives each selected credential's DEK, re-wraps every DEK under a fresh
+# derives each selected credential's inner key, re-wraps every one under a fresh
 # random key generated for that unlock (never K_server), and keeps the result
 # only in this process's memory -- see ``pytidb.ext.mcp.store.UnlockStore``.
-# A user can then drop those DEKs again via ``/lock``.
+# A user can then drop those keys again via ``/lock``.
+#
+# Each unlock carries an absolute TTL (5 minutes / 1 hour / 1 day / forever);
+# a background sweeper drops and zeroizes sessions once their TTL elapses, so
+# the password is re-locked automatically without another request.
 #
 # These routes are registered with ``custom_route``, which bypasses the SDK's
 # bearer-auth middleware by design, so each verifies the caller itself and
@@ -352,16 +383,28 @@ def _invalid_user_ids(raw: object) -> bool:
     )
 
 
+def _invalid_ttl(raw: object) -> bool:
+    """Return ``True`` when ``raw`` is present but is not a non-negative int."""
+    if raw is None:
+        return False
+    return (
+        not isinstance(raw, int)
+        or isinstance(raw, bool)
+        or raw < 0
+    )
+
+
 @mcp.custom_route("/unlock", methods=["POST"])
 async def unlock_route(request: Request) -> Response:
-    """Unlock the authenticated caller's credentials for the idle TTL.
+    """Unlock the authenticated caller's credentials for the requested TTL.
 
-    Body: ``{"k_user": "<base64 of 32 bytes>", "user_ids": [<int>, ...]?}``.
-    ``user_ids`` selects which credentials to unlock; when omitted every
-    credential the caller owns is unlocked.  The owner is taken from the
-    verified bearer token -- never from the body -- so no request can unlock
-    another user's credentials.  ``K_user`` is used only to derive the DEKs and
-    is never stored.
+    Body: ``{"k_user": "<base64 of 32 bytes>", "user_ids": [<int>, ...]?,
+    "ttl_seconds": <int>?}``.  ``user_ids`` selects which credentials to unlock;
+    when omitted every credential the caller owns is unlocked.  ``ttl_seconds``
+    is the absolute window after which the unlock auto-locks; omit it (or pass
+    ``0``) for *forever*.  The owner is taken from the verified bearer token --
+    never from the body -- so no request can unlock another user's credentials.
+    ``K_user`` is used only to derive the inner keys and is never stored.
     """
     sub = mcp_auth.current_subject()
     if not sub:
@@ -392,10 +435,16 @@ async def unlock_route(request: Request) -> Response:
             {"error": "user_ids must be a list of integers"}, status_code=400
         )
 
+    ttl_seconds = body.get("ttl_seconds")
+    if _invalid_ttl(ttl_seconds):
+        return JSONResponse(
+            {"error": "ttl_seconds must be a non-negative integer"}, status_code=400
+        )
+
     meta_client = connect_meta_client()
     try:
         meta = MetaStore(meta_client)
-        count = meta.unlock(sub, k_user, cred_ids=user_ids)
+        count = meta.unlock(sub, k_user, cred_ids=user_ids, ttl_seconds=ttl_seconds)
     except Exception as e:  # noqa: BLE001 - never leak internals to the caller
         log.error("unlock failed for %s: %s", sub, e)
         return JSONResponse({"error": "unlock failed"}, status_code=500)
@@ -406,7 +455,7 @@ async def unlock_route(request: Request) -> Response:
         {
             "ok": True,
             "credentials": count,
-            "expires_in": int(get_unlock_store().ttl_seconds),
+            "expires_in": get_unlock_store().remaining_seconds(sub),
         }
     )
 
@@ -423,7 +472,7 @@ async def unlock_status_route(request: Request) -> Response:
         {
             "ok": True,
             "unlocked": store.list_unlocked(sub),
-            "expires_in": int(store.ttl_seconds),
+            "expires_in": store.remaining_seconds(sub),
         }
     )
 

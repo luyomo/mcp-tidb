@@ -14,7 +14,7 @@ This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yom
 - An MCP server (SSE + stdio) exposed as the `yomo-mcp-server` console script, containerized with a `Dockerfile` and `docker-compose.yml`.
 - **OAuth 2.0 resource-server authentication** (RFC 9728) backed by Keycloak — clients discover the realm from the server's `401` challenge and run the login themselves.
 - A **per-user connection registry**: each user owns connection profiles and database users, scoped by the OIDC `sub` claim.
-- **Split-key credential protection** (Argon2id + HKDF-SHA256 + AES-256-GCM) with a per-user master passphrase.
+- **Two-layer credential protection** (Argon2id + HKDF-SHA256 + AES-256-GCM) with a per-user master passphrase.
 - An **admin web portal** (`admin-web/`) for registering connections, with a FastAPI backend and a React (OIDC + PKCE) SPA.
 - Client-side **login tooling** for clients without native remote-MCP OAuth: a device-code login helper and a stdio ↔ SSE bridge.
 
@@ -40,12 +40,12 @@ This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yom
 - Connection profiles and database users are scoped to the OIDC `sub`, giving multi-user isolation.
 - 10 tools are exposed (see [Tools](#tools-exposed)); every database operation accepts an optional `user_id` and defaults to the connection selected with `use_connection`.
 
-### Credential protection (split-key envelope)
+### Credential protection (two-layer envelope)
 
-- Credentials are sealed with **Argon2id + HKDF-SHA256 + AES-256-GCM**; the AES-GCM AAD binds `sub`, `cred_id`, key version, endpoint, port and user name.
+- Credentials are sealed with a **two-layer envelope** (`Argon2id → HKDF-SHA256 → AES-256-GCM`): an inner layer bound to the user's `K_user` is wrapped by an outer layer under the server-side `K_server`, so `K_server` can be rotated without the passphrase. The AES-GCM AAD binds `sub`, `cred_id`, endpoint, port and user name (and, for the outer layer, the key version).
 - The **master passphrase** is tied to the user's OIDC `sub`; one passphrase protects all of that user's credentials.
 - Passphrase verification uses a **sealed marker blob** (`MCP-PASS-CHECK-v1`) in the `user_keys.k_user_check` column, requiring both the client-derived `K_user` and the server-side `K_server`.
-- Legacy (v1) and split-key (v2) credentials are both readable (dual-read).
+- **Unlock TTL**: when unlocking via the admin portal you pick an absolute window — **5 minutes / 1 hour / 1 day / forever** (default *forever*). The MCP server keeps the credential in RAM only until the window elapses and then auto-locks it (a background sweeper drops and zeroizes expired sessions); a live session also never survives a process restart.
 
 ### Admin web portal
 
@@ -155,7 +155,6 @@ Cursor / VS Code: register `https://mcp.tidbkit.com/sse` as an SSE/remote MCP se
 
 ## Upgrade / operator notes
 
-- Apply the migrations in `docs/ddl/migrations/` (in particular `002_passphrase_check.sql`, which adds the `k_user_check` column) before using master-passphrase verification or re-encrypting credentials.
-- Set identical `K_SERVER_V1` and `ACTIVE_SERVER_KEY_VERSION` on both the admin API and the MCP server; otherwise v2 credentials cannot be decrypted.
-- Keep `YOMO_MCP_CREDENTIAL_KEY` stable across the server and admin app, or stored credentials can no longer be decrypted.
+- Apply `docs/ddl/yomo_mcp_meta.sql` before first use; it now creates the `connection_users` envelope columns and the `user_keys` table in one pass (there are no separate migration files).
+- Set identical `K_SERVER_V1` and `ACTIVE_SERVER_KEY_VERSION` on both the admin API and the MCP server, and keep the `K_SERVER_V*` keys stable, or stored credentials can no longer be decrypted.
 - `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `sse` only.

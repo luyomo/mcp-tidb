@@ -1,13 +1,17 @@
 # MCP Database Credential Protection — Design
 
-Status: **draft**. Target model: **Split-Key Envelope Encryption**
-(`Argon2id` + `HKDF-SHA256` + `AES-256-GCM`).
-Current model: a single static AES-256-GCM key shared by the MCP server and the
-admin API.
+Status: **draft** — the two-layer **encryption core** (§5) is implemented; the
+memory-lifetime hardening of the decrypted password (§2.4 / §7.3) and the
+AWS Secrets Manager path (§9) are still open.
 
-This document describes (a) what the repository does today, (b) the gaps against
-the target model, (c) the target design, and (d) how to migrate without breaking
-stored credentials.
+Model: **Two-layer envelope encryption** — `Argon2id` + `HKDF-SHA256` +
+`AES-256-GCM`, with an **inner** layer bound to `K_user` and an **outer** layer
+bound to the versioned `K_server`. This is the **only** scheme; the earlier
+single static AES-256-GCM key has been removed (the project is pre-production, so
+no data backfill was needed).
+
+This document describes (a) the current design, (b) the gaps that remain, and
+(c) the cryptography.
 
 ---
 
@@ -29,7 +33,7 @@ stored credentials.
 
 ---
 
-## 2. Current State (as-is)
+## 2. Current Design
 
 ### 2.1 Components
 
@@ -46,12 +50,14 @@ stored credentials.
 
 ### 2.2 Credential storage
 
-- `connection_users.masked_credentials` is `VARBINARY(1024)` holding
-  `base64( nonce(12) ‖ AES-256-GCM ct+tag )` — see `CredentialCipher` in
-  `pytidb/ext/mcp/store.py`.
-- The key is `YOMO_MCP_CREDENTIAL_KEY`: a base64-encoded 32-byte value read from
-  the environment and shared by **both** the MCP server and the admin API.
-- There is **no AAD**, **no per-record salt**, and **no key/version marker**.
+- A credential is stored as a **two-layer** envelope in `connection_users`
+  (`cred_key_version`, `hkdf_salt`, `aes_nonce`, `ciphertext`) — see §5 for the
+  exact construction and §6 for the columns.
+- `K_server` is a versioned 32-byte key read from the environment (`K_SERVER_V*`,
+  active selected by `ACTIVE_SERVER_KEY_VERSION`) and held by **both** the MCP
+  server and the admin API.
+- `K_user` is derived from the user's master passphrase (`Argon2id`, per-`sub`
+  `argon2_salt`) and is **never stored**.
 - `sub` (owner) lives on `connections`; the credential row has no `sub` of its own.
 
 ### 2.3 Authorization
@@ -81,21 +87,21 @@ stored credentials.
 
 ## 3. Gaps → Decisions
 
-| Gap | Risk | Decision |
-| :--- | :--- | :--- |
-| One static key shared by server and admin | a single leak decrypts every row | Split-key envelope (§5) |
-| No version marker on rows or blobs | rotation is impossible | `cred_key_version` column + blob version byte |
-| No AAD | ciphertext is not bound to its row/version | AAD = `sub ‖ cred_id ‖ server_key_version` |
-| Password kept as `str`, no TTL | long residency, no zeroization | `bytearray` buffers + TTL eviction (§7.3) |
-| `K_user` unavailable on the MCP tool path | target model cannot run as written | Token-verified `POST /unlock` + RAM-only owner-scoped DEK cache (§7.2) |
+| Gap | Risk | Decision | Status |
+| :--- | :--- | :--- | :--- |
+| One static key shared by server and admin | a single leak decrypts every row | Two-layer envelope (§5) | ✔ Done |
+| No version marker on rows or blobs | rotation is impossible | `cred_key_version` column | ✔ Done |
+| No AAD | ciphertext is not bound to its row/version | per-layer AAD = `sub ‖ cred_id ‖ …` (§5) | ✔ Done |
+| Password kept as `str`, no TTL | long residency, no zeroization | `bytearray` buffers + absolute-TTL eviction (§7.3) | ⚠️ **Partial** — the unlock cache has an absolute TTL + zeroization, but `TargetConnection.password` is still a Python `str` (§2.4) |
+| `K_user` unavailable on the MCP tool path | target model cannot run as written | Token-verified `POST /unlock` + RAM-only owner-scoped key cache (§7.2) | ✔ Done |
 
 ---
 
-## 4. Target Architecture
+## 4. Architecture
 
 ```text
-[Admin SPA (OIDC + Keycloak OTP)] --TLS 1.3--> [Admin API]  --write v2 envelope--> [meta DB]
-[LLM / MCP client]                 --OIDC----> [MCP server] --read  v2 envelope--> [meta DB]
+[Admin SPA (OIDC + Keycloak OTP)] --TLS 1.3--> [Admin API]  --write two-layer envelope--> [meta DB]
+[LLM / MCP client]                 --OIDC----> [MCP server] --read  two-layer envelope--> [meta DB]
 
 K_server source:
   today   : environment variable (injected via .env / compose / K8s Secret)
@@ -106,7 +112,6 @@ Environment variables:
 
 | Variable | Purpose |
 | :--- | :--- |
-| `YOMO_MCP_CREDENTIAL_KEY` | Legacy single key; read-only after migration |
 | `K_SERVER_V1`, `K_SERVER_V2`, ... | Versioned server keys |
 | `ACTIVE_SERVER_KEY_VERSION` | Version used for new writes |
 | `YOMO_MCP_META_DATABASE` | Meta schema name |
@@ -115,47 +120,66 @@ Environment variables:
 
 ## 5. Cryptography (normative)
 
+**Two-layer envelope (current).** The inner layer is bound to the user, the
+outer layer to the server key, so the two rotate independently.
+
 | Step | Definition |
 | :--- | :--- |
 | `K_user` | `Argon2id(passphrase, argon2_salt)` — m=64 MiB, t=3, p=1, salt=16 B, out=32 B (browser/WASM) |
-| `DEK` | `HKDF-SHA256(ikm = K_user ‖ K_SERVER_V{n}, salt = hkdf_salt(16 B), info = "db-cred-dek-v1" ‖ server_key_version)` |
-| Seal | `AES-256-GCM(DEK, nonce, plaintext, aad)`; nonce = 12 B random per record; tag = 16 B |
-| AAD | `sub ‖ cred_id ‖ server_key_version` |
-| Blob | `version_byte ‖ nonce(12) ‖ ct+tag` (v2). Legacy blobs (no version byte) are read-only. |
+| `K_inner` | `HKDF-SHA256(ikm = K_user, salt = hkdf_salt(16 B), info = "db-cred-inner-v1")` — **no** `key_version`, so it survives `K_server` rotation |
+| Inner seal | `C_inner = AES-256-GCM(K_inner, nonce_inner(12 B), plaintext, inner_aad)`; tag = 16 B |
+| Outer seal | `C_outer = AES-256-GCM(K_server, nonce_outer(12 B), nonce_inner ‖ C_inner, outer_aad)` |
+| Inner AAD | `sub ‖ cred_id ‖ db_type ‖ endpoint ‖ port ‖ db_name ‖ user_name` (no `server_key_version`) |
+| Outer AAD | `sub ‖ cred_id ‖ server_key_version ‖ db_type ‖ endpoint ‖ port ‖ db_name ‖ user_name` |
+| Stored columns | `cred_key_version`(K_server) ‖ `hkdf_salt`(inner salt) ‖ `aes_nonce`(outer nonce) ‖ `ciphertext`(`C_outer`) |
 
 Notes:
 
-- `HKDF` is used as an **extract-then-expand secret combiner**
-  (NIST SP 800-56Cr2): `DEK` requires **both** `K_user` and `K_server`. Knowing
-  either key alone is insufficient.
-- `hkdf_salt`, `aes_nonce`, and the `info` label are distinct per record, giving
-  domain separation and freshness.
+- The **inner** layer requires `K_user`; the **outer** layer requires `K_server`.
+  Recovering the password needs **both**; knowing either key alone is insufficient.
+- Because `K_inner` and `inner_aad` carry no `key_version`, `K_server` can be
+  rotated (`V1` → `V2`) by re-wrapping `C_inner` alone — no passphrase needed
+  (`yomo-mcp-admin rewrap`).
+- `hkdf_salt`, the two nonces, and the `info` label are distinct per record,
+  giving domain separation and freshness.
 - `K_user` is sent to the backend only over TLS 1.3 and must be zeroized
-  immediately after `DEK` derivation.
+  immediately after `K_inner` derivation.
 
 ---
 
-## 6. Data Model (delta DDL)
+## 6. Data Model
 
-Apply on `connection_users` in `yomo_mcp_meta`:
+There are no migration files: the two-layer envelope columns and the `user_keys`
+table are part of the single base schema
+(`docs/ddl/yomo_mcp_meta.sql`). The relevant parts of `connection_users`:
 
 ```sql
-ALTER TABLE connection_users
-    ADD COLUMN cred_key_version INT       NOT NULL DEFAULT 1,
-    ADD COLUMN hkdf_salt        BINARY(16) NOT NULL,
-    ADD COLUMN aes_nonce        BINARY(12) NOT NULL,
-    ADD COLUMN ciphertext       VARBINARY(1024) NOT NULL;
--- masked_credentials is retained for legacy reads, then dropped in phase 3.
+CREATE TABLE IF NOT EXISTS connection_users (
+    id               BIGINT       NOT NULL AUTO_INCREMENT,
+    pt_id            BIGINT       NOT NULL,          -- -> connections.id
+    user_name        VARCHAR(255) NOT NULL,
+    description      VARCHAR(255)     NULL,
+    cred_key_version INT              NULL,          -- K_server version
+    hkdf_salt        BINARY(16)       NULL,          -- inner HKDF salt
+    aes_nonce        BINARY(12)       NULL,          -- OUTER AES-GCM nonce
+    ciphertext       VARBINARY(1024)  NULL,          -- C_outer
+    PRIMARY KEY (id)
+);
 ```
 
+The column mapping is `cred_key_version` = `K_server` version, `hkdf_salt` =
+inner salt, `aes_nonce` = **outer** nonce, `ciphertext` = `C_outer` (§5).
+
 `argon2_salt` is **per `sub`**, not per credential, and `sub` currently lives on
-`connections`, so store it in a small table:
+`connections`, so it is stored once in a small table (also created by the base
+schema):
 
 ```sql
 CREATE TABLE IF NOT EXISTS user_keys (
-    sub         VARCHAR(255) NOT NULL,
-    argon2_salt BINARY(16)   NOT NULL,
-    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sub          VARCHAR(255)   NOT NULL,
+    argon2_salt  BINARY(16)     NOT NULL,
+    k_user_check VARBINARY(256)     NULL,   -- sealed passphrase marker (§5)
+    created_at   TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (sub)
 );
 ```
@@ -173,35 +197,48 @@ Mapping to the original design table: `cred_id` → `connection_users.id`;
 1. User authenticates in the SPA (OIDC + Keycloak OTP), establishing `sub`.
 2. Client fetches or generates the per-`sub` `argon2_salt` and derives
    `K_user = Argon2id(passphrase, argon2_salt)`.
-3. Client sends `(K_user, hkdf_salt, db_password)` over TLS 1.3.
-4. Backend derives `DEK = HKDF-SHA256(K_user ‖ K_SERVER_ACTIVE, hkdf_salt, "db-cred-dek-v1" ‖ version)`.
-5. Backend seals `db_password` with AES-256-GCM, persists the row bound to `sub`
-   with `cred_key_version`, then zeroizes `K_user`, `DEK`, and plaintext buffers.
+3. Client sends `(K_user, db_password)` over TLS 1.3.
+4. Backend derives `K_inner = HKDF-SHA256(K_user, hkdf_salt, "db-cred-inner-v1")`,
+   seals the password as `C_inner`, then wraps `nonce_inner ‖ C_inner` as
+   `C_outer` under the active `K_server` (§5).
+5. Backend persists the row bound to `sub` (`cred_key_version`, the envelope
+   columns), then zeroizes `K_user`, `K_inner`, and plaintext buffers.
 
 ### 7.2 Unlock / Reconnect (MCP server)
 
 1. A user `POST`s their `K_user` to `/unlock` on the MCP server with an OIDC
    bearer token; the server takes `sub` from the **verified** token, never from
    the request body, so a caller can only unlock their own credentials.
-2. For every credential `sub` owns the server derives its `DEK` from
-   `K_user` + `K_server`, then immediately re-wraps that `DEK` under a **fresh
-   random key generated for this unlock** (never `K_server`) and keeps the
-   `{kek, wrapped DEKs}` pair **only in its own RAM**, keyed by `sub`.
-3. On a tool call the server unwraps the `DEK` it needs (and zeroizes the copy
-   right after use), decrypts the credential, and opens or reuses the DB
-   connection pool — no passphrase prompt for the life of the unlock.
-4. The unlock is owner-scoped and lapses after the idle TTL; it never touches the
+2. The request carries an optional **`ttl_seconds`**. The SPA offers **5 minutes /
+   1 hour / 1 day / forever** (default) and passes seconds (`0` = forever).
+   For every credential `sub` owns the server derives its **inner key** from
+   `K_user` (with the row's `hkdf_salt`); the outer layer is applied from
+   `K_server` only at read time, so a later `K_server` rotation does not
+   invalidate a live unlock. Each key is immediately re-wrapped under a **fresh
+   random key generated for this unlock** (never `K_server`) and the
+   `{kek, wrapped keys}` pair is kept **only in its own RAM**, keyed by `sub`.
+3. On a tool call the server unwraps the key it needs (and zeroizes the copy
+   right after use), peels the outer layer with `K_server`, decrypts the
+   credential, and opens or reuses the DB connection pool — no passphrase prompt
+   for the life of the unlock.
+4. The unlock is owner-scoped and lapses after its TTL; it never touches the
    meta database.
 
 ### 7.3 Memory Lifecycle
 
-- Unlock sessions live **only in the MCP server's RAM**, keyed by `sub` (owner),
-  with a bounded **idle TTL** (15–30 min) that refreshes each time a DEK is used.
+- Unlock sessions live **only in the MCP server's RAM**, keyed by `sub` (owner).
+  The TTL is **absolute**: the deadline is fixed at unlock time (5 min / 1 hour /
+  1 day / forever) and is **not refreshed by reads**, so a session auto-locks once
+  its window elapses. `forever` stays unlocked until a manual lock or process
+  exit.
+- A background sweeper thread in the MCP server calls `evict_expired()` roughly
+  every 30 s, and the read path also lazily drops an expired session, so an
+  expired unlock is zeroized promptly rather than only when next touched.
 - Each session holds a per-unlock random wrapping key (`kek`) plus the wrapped
-  DEKs. A `DEK` exists as plaintext only for the instant it is needed and is
-  zeroized immediately after.
+  user-gated inner keys. A key exists as plaintext only for the instant it is
+  needed and is zeroized immediately after.
 - On TTL expiry, explicit lock, or process exit: drop the session and zero the
-  `kek` and every wrapped-DEK buffer. No DEK is ever persisted.
+  `kek` and every wrapped-key buffer. No key is ever persisted.
 - Never log DSNs, passwords, key material, or ciphertext.
 
 ---
@@ -214,8 +251,10 @@ Mapping to the original design table: `cred_id` → `connection_users.id`;
    `K_SERVER_V2`, and `ACTIVE_SERVER_KEY_VERSION=2`.
 2. New/updated credentials are written with `K_SERVER_V2` (`cred_key_version = 2`).
 3. Existing rows decrypt using `K_SERVER_V{row.cred_key_version}`.
-4. Re-encrypt (`v1` → `v2`) lazily during unlock/use with a **fresh `hkdf_salt`
-   and `aes_nonce`**, then retire `K_SERVER_V1` once no rows reference it.
+4. Re-wrap (`v1` → `v2`) with `yomo-mcp-admin rewrap --to-version 2`: only the
+   **outer** layer is rewritten, so `C_inner` (and its salt) is carried over
+   untouched and **no passphrase is needed**. Retire `K_SERVER_V1` once no rows
+   reference it.
 
 ### 8.2 Database passwords
 
@@ -248,34 +287,34 @@ escrowed. The recovery mechanism must be defined explicitly:
   `sub` ownership verification on every credential access.
 - **Zeroization:** wipe `bytearray`/`[]byte` secret buffers after use.
 - **Logging:** disable dumping environment variables in logs and crash reports.
-- **Known failure mode:** regenerating `YOMO_MCP_CREDENTIAL_KEY` today makes all
-  stored rows undecryptable; the version column (§6) is what removes this.
+- **Known failure mode:** rotating or losing a `K_server` version makes rows
+  sealed under it undecryptable, so keep retired versions available until the
+  `rewrap` migration completes; the versioned `K_server` (§6) is what makes
+  rotation possible without the passphrase.
 
 ---
 
-## 10. Migration & Rollout
+## 10. Rollout
 
-| Phase | Action |
-| :--- | :--- |
-| P0 | Add columns + key-version plumbing; implement **dual-read** (legacy blob vs v2 envelope). |
-| P1 | Write v2 for all new/updated credentials. |
-| P2 | Lazily re-wrap legacy rows on access (fresh `hkdf_salt` + `aes_nonce`). |
-| P3 | Drop `masked_credentials` / retire `YOMO_MCP_CREDENTIAL_KEY` once no rows reference it. |
-
-Rollback: keep the legacy key available and the dual-read path until P3.
+The project is pre-production with no data to preserve, so there is **no
+migration path**: the two-layer envelope and the `user_keys` table are simply part
+of the base schema (`docs/ddl/yomo_mcp_meta.sql`). Deploy the schema, register
+credentials afresh, and the earlier single-layer scheme (and its key
+`YOMO_MCP_CREDENTIAL_KEY`) no longer exists in the code.
 
 ---
 
 ## 11. Open Questions
 
-- **Q1 (resolved) — How does the MCP server obtain `K_user`/`DEK` at tool-call
+- **Q1 (resolved) — How does the MCP server obtain `K_user` at tool-call
   time?** Decision: the MCP server hosts a token-verified `POST /unlock` and
-  keeps a **RAM-only, owner-scoped** DEK cache. A user delivers `K_user` once;
-  the server derives each `DEK`, immediately re-wraps it under a **fresh random
-  per-unlock key** (never `K_server`), and holds the result only in process
-  memory with an idle TTL (`§7.2`/`§7.3`). Nothing is persisted, so a DB-only
-  breach — even with `K_server` — yields nothing. A host operator can still read
-  a running process's memory; the window is bounded and owner-scoped.
+  keeps a **RAM-only, owner-scoped** cache of user-gated inner keys. A user
+  delivers `K_user` once; the server derives each **inner key**, immediately
+  re-wraps it under a **fresh random per-unlock key** (never `K_server`), and
+  holds the result only in process memory with an **absolute TTL**
+  (`§7.2`/`§7.3`). Nothing is persisted, so a DB-only breach — even with
+  `K_server` — yields nothing. A host operator can still read a running process's
+  memory; the window is bounded and owner-scoped.
 - **Q2 — TOTP enforcement:** confirm 2FA is enforced via Keycloak OTP step-up
   (`acr`/`amr` claims) rather than an app-implemented Google Authenticator
   (recommended; matches the current IdP).

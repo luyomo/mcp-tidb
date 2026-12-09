@@ -244,7 +244,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                         <strong>Update and re-encrypt {user.user_name}</strong>
                         <p className="muted small">
                           Re-enter the database password to verify it and
-                          migrate this row to split-key encryption.
+                          re-encrypt this row with your master passphrase.
                         </p>
                         <div className="form-grid">
                           <label className="field">

@@ -24,6 +24,23 @@ interface Notice {
   text: string
 }
 
+/** Unlock TTL choices; `forever` maps to `0` seconds (never auto-lock). */
+const TTL_OPTIONS: { value: string; label: string }[] = [
+  { value: '300', label: '5 minutes' },
+  { value: '3600', label: '1 hour' },
+  { value: '86400', label: '1 day' },
+  { value: 'forever', label: 'Forever' },
+]
+
+type TtlValue = '300' | '3600' | '86400' | 'forever'
+
+function formatDuration(seconds: number): string {
+  if (seconds >= 86400) return `${Math.round(seconds / 86400)} day(s)`
+  if (seconds >= 3600) return `${Math.round(seconds / 3600)} hour(s)`
+  if (seconds >= 60) return `${Math.round(seconds / 60)} minute(s)`
+  return `${seconds}s`
+}
+
 export function UnlockPanel({ token, onUnauthorized }: Props) {
   const [keys, setKeys] = useState<KeyInfo[]>([])
   const [available, setAvailable] = useState(true)
@@ -34,6 +51,7 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [passphrase, setPassphrase] = useState('')
   const [showPass, setShowPass] = useState(false)
+  const [ttl, setTtl] = useState<TtlValue>('forever')
 
   const handleError = useCallback(
     (err: unknown) => {
@@ -93,14 +111,16 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
     try {
       const { argon2_salt } = await api.argon2Salt(token)
       const k_user = await deriveKUser(passphrase, argon2_salt)
-      const result = await api.unlock(token, k_user, selectedIds)
+      const ttlSeconds = ttl === 'forever' ? 0 : Number(ttl)
+      const result = await api.unlock(token, k_user, selectedIds, ttlSeconds)
       setPassphrase('')
       if (result.ok) {
+        const validity = result.expires_in
+          ? ` — valid for ${formatDuration(result.expires_in)}`
+          : ' — no expiry'
         setNotice({
           ok: true,
-          text: `Unlocked ${result.credentials ?? selectedIds.length} credential(s)${
-            result.expires_in ? ` — valid for ${result.expires_in}s` : ''
-          }`,
+          text: `Unlocked ${result.credentials ?? selectedIds.length} credential(s)${validity}`,
         })
         await load()
       } else {
@@ -290,6 +310,21 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
               )}
             </button>
           </div>
+        </label>
+        <label className="field">
+          <span>Auto-lock after</span>
+          <select
+            value={ttl}
+            onChange={(e) => setTtl(e.target.value as TtlValue)}
+            disabled={busy}
+            title="How long the unlocked credentials stay in the MCP server's memory"
+          >
+            {TTL_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
         </label>
         <button
           className="primary"

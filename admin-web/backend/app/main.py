@@ -73,6 +73,16 @@ def create_app() -> FastAPI:
     async def _test_failed(_request: Request, exc: ConnectionTestError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        # Log the full traceback for the operator, but still answer with JSON so
+        # the SPA can show a readable message instead of choking on a plain-text
+        # "Internal Server Error".
+        log.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"}
+        )
+
     # Mounted last so every /api, /docs and /healthz route keeps precedence.
     if FRONTEND_DIST.is_dir():
         app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="spa")

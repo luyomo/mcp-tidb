@@ -1,17 +1,19 @@
-"""Split-key envelope encryption for MCP-stored credentials.
+"""Two-layer envelope encryption for MCP-stored credentials.
 
-Target model (see ``docs/design/credential-protection.md``): a stored password is
-sealed with AES-256-GCM under a per-credential Data Encryption Key (``DEK``)
-derived with HKDF-SHA256 from **two independent secrets**::
+Target model (see ``README.md`` §4 and ``docs/design/credential-protection.md``):
+a stored password is sealed with **two** AES-256-GCM layers so the user-bound
+secret and the server key rotate independently::
 
-    K_user = Argon2id(master_passphrase, argon2_salt)          # held by the user
-    DEK    = HKDF-SHA256(ikm = K_user || K_server,
-                         salt = hkdf_salt,
-                         info = "db-cred-dek-v1:<version>")
+    K_user    = Argon2id(master_passphrase, argon2_salt)      # held by the user
+    K_inner   = HKDF-SHA256(ikm = K_user, salt = hkdf_salt,
+                            info = "db-cred-inner-v1")
+    C_inner   = AES-256-GCM(K_inner, nonce_inner, password, inner_aad)
+    C_outer   = AES-256-GCM(K_server, nonce_outer,
+                            nonce_inner || C_inner, outer_aad)
 
-Neither ``K_user`` nor ``K_server`` alone can produce the ``DEK``, so neither a
-leak of the meta database (ciphertext + public parameters) nor a leak of one
-secret is enough to recover a stored password.
+Neither ``K_user`` nor ``K_server`` alone can recover the password, and because
+the inner layer carries no ``key_version``, ``K_server`` can be rotated
+(``V1`` -> ``V2``) by re-wrapping ``C_inner`` alone -- no passphrase required.
 
 This module holds only the pure primitives; persistence lives in
 ``pytidb.ext.mcp.store``.
@@ -36,11 +38,14 @@ ARGON2_TIME_COST = 3
 ARGON2_MEMORY_COST = 64 * 1024  # KiB, i.e. 64 MiB
 ARGON2_PARALLELISM = 1
 
-#: HKDF ``info`` prefix; suffixed with ``:<key_version>`` for domain separation.
-HKDF_INFO_PREFIX = b"db-cred-dek-v1"
+#: HKDF ``info`` for the inner (user-bound) key of the two-layer scheme.  It
+#: deliberately carries no ``key_version``: the inner layer must stay stable
+#: across ``K_server`` rotations so a rotation needs no passphrase.
+INNER_INFO_PREFIX = b"db-cred-inner-v1"
 
-#: Prefix for the canonical AAD encoding, so the binding can be versioned later.
-AAD_SCHEME = b"db-cred-aad-v1"
+#: Canonical AAD prefixes for the two layers of the two-layer scheme.
+INNER_AAD_SCHEME = b"db-cred-aad-inner-v1"
+OUTER_AAD_SCHEME = b"db-cred-aad-outer-v1"
 
 #: Environment variables holding the versioned server keys and the active one.
 SERVER_KEY_ENV_PREFIX = "K_SERVER_V"
@@ -137,27 +142,30 @@ def derive_k_user(passphrase: str, argon2_salt: bytes) -> bytes:
     )
 
 
-def derive_dek(
-    k_user: bytes, k_server: bytes, hkdf_salt: bytes, key_version: int
-) -> bytes:
-    """Combine ``K_user`` and ``K_server`` into the per-record ``DEK``."""
+def derive_inner_key(k_user: bytes, hkdf_salt: bytes) -> bytearray:
+    """Derive the inner (user-bound) key of the two-layer scheme.
+
+    Returns a :class:`bytearray` the caller must :func:`zeroize`.  The result
+    depends only on ``K_user`` and the per-record salt -- never on
+    ``key_version`` -- so it can be re-derived after a ``K_server`` rotation
+    without the passphrase.
+    """
     if len(k_user) != KEY_LEN:
         raise ValueError(f"K_user must be {KEY_LEN} bytes")
-    if len(k_server) != KEY_LEN:
-        raise ValueError(f"K_server must be {KEY_LEN} bytes")
     if len(hkdf_salt) != SALT_LEN:
         raise ValueError(f"hkdf_salt must be {SALT_LEN} bytes")
 
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-    info = HKDF_INFO_PREFIX + b":" + str(int(key_version)).encode("ascii")
-    return HKDF(
-        algorithm=hashes.SHA256(),
-        length=KEY_LEN,
-        salt=hkdf_salt,
-        info=info,
-    ).derive(k_user + k_server)
+    return bytearray(
+        HKDF(
+            algorithm=hashes.SHA256(),
+            length=KEY_LEN,
+            salt=hkdf_salt,
+            info=INNER_INFO_PREFIX,
+        ).derive(k_user)
+    )
 
 
 def _length_prefixed(value: object) -> bytes:
@@ -167,7 +175,27 @@ def _length_prefixed(value: object) -> bytes:
     return len(raw).to_bytes(2, "big") + raw
 
 
-def build_aad(
+def build_inner_aad(
+    *,
+    sub: str,
+    cred_id: object,
+    db_type: str,
+    endpoint: str,
+    port: object,
+    db_name: str,
+    user_name: str,
+) -> bytes:
+    """Build the AAD of the **inner** (user-bound) layer.
+
+    Binds the record context **except** ``key_version``: the inner ciphertext
+    must survive a ``K_server`` rotation untouched, so its AAD must not depend
+    on the server key version.
+    """
+    fields = (sub, cred_id, db_type, endpoint, port, db_name, user_name)
+    return INNER_AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
+
+
+def build_outer_aad(
     *,
     sub: str,
     cred_id: object,
@@ -178,12 +206,11 @@ def build_aad(
     db_name: str,
     user_name: str,
 ) -> bytes:
-    """Build the canonical AAD binding a ciphertext to its row and context.
+    """Build the AAD of the **outer** (server-key) layer.
 
-    Length-prefixing each field makes the encoding unambiguous (``"a" + "12"``
-    can never collide with ``"a1" + "2"``).  Authenticating the connection
-    targets means a tampered ``endpoint``/``port``/``user_name`` makes
-    decryption fail instead of silently redirecting the connection.
+    Binds ``key_version`` (so a wrap cannot be replayed under a different
+    ``K_server`` version) plus the row context (so the outer blob cannot be
+    moved to another row).
     """
     fields = (
         sub,
@@ -195,12 +222,17 @@ def build_aad(
         db_name,
         user_name,
     )
-    return AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
+    return OUTER_AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
 
 
 @dataclass(frozen=True)
 class SealedCredential:
-    """A v2 envelope as stored in the meta table's credential columns."""
+    """A sealed two-layer envelope as stored in the meta table's columns.
+
+    The four fields map onto the four credential columns: ``cred_key_version``,
+    ``hkdf_salt`` (the inner salt), ``aes_nonce`` (the outer nonce) and
+    ``ciphertext`` (``C_outer``).
+    """
 
     key_version: int
     hkdf_salt: bytes
@@ -208,15 +240,29 @@ class SealedCredential:
     ciphertext: bytes  # ciphertext || authentication tag
 
 
-def seal_credential(
+# ---------------------------------------------------------------------------
+# Two-layer scheme
+#
+# The inner layer (``C_inner``) is bound to ``K_user`` and the record context;
+# the outer layer wraps ``nonce_inner || C_inner`` under ``K_server``.  Because
+# the outer layer is separate, ``K_server`` rotates without the passphrase.
+# ---------------------------------------------------------------------------
+
+
+def seal_two_layer(
     *,
     plaintext: bytes,
     k_user: bytes,
     keyring: ServerKeyring,
-    aad: bytes,
+    inner_aad: bytes,
+    outer_aad: bytes,
     key_version: Optional[int] = None,
 ) -> SealedCredential:
-    """Seal ``plaintext`` into a fresh v2 envelope under a new ``DEK``."""
+    """Seal ``plaintext`` into a fresh two-layer envelope.
+
+    ``outer_aad`` must be built for the same ``key_version`` this envelope is
+    sealed under (i.e. :func:`build_outer_aad` with that version).
+    """
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     version = keyring.active_version if key_version is None else int(key_version)
@@ -225,65 +271,120 @@ def seal_credential(
             f"no active server key version configured ({ACTIVE_VERSION_ENV})"
         )
     k_server = keyring.key_for(version)
-    hkdf_salt = os.urandom(SALT_LEN)
-    aes_nonce = os.urandom(NONCE_LEN)
 
-    dek = bytearray(derive_dek(k_user, k_server, hkdf_salt, version))
+    hkdf_salt = os.urandom(SALT_LEN)
+    inner_nonce = os.urandom(NONCE_LEN)
+    inner_key = derive_inner_key(k_user, hkdf_salt)
     try:
-        ciphertext = AESGCM(dek).encrypt(aes_nonce, plaintext, aad)
+        c_inner = AESGCM(inner_key).encrypt(inner_nonce, plaintext, inner_aad)
     finally:
-        zeroize(dek)
+        zeroize(inner_key)
+
+    outer_nonce = os.urandom(NONCE_LEN)
+    c_outer = AESGCM(k_server).encrypt(
+        outer_nonce, inner_nonce + c_inner, outer_aad
+    )
     return SealedCredential(
         key_version=version,
         hkdf_salt=hkdf_salt,
-        aes_nonce=aes_nonce,
-        ciphertext=ciphertext,
+        aes_nonce=outer_nonce,
+        ciphertext=c_outer,
     )
 
 
-def open_credential(
+def open_two_layer(
     sealed: SealedCredential,
     *,
     k_user: bytes,
     keyring: ServerKeyring,
-    aad: bytes,
+    inner_aad: bytes,
+    outer_aad: bytes,
 ) -> bytes:
-    """Open a v2 envelope, raising ``InvalidTag`` if anything was tampered with."""
+    """Open a two-layer envelope with an explicit ``K_user``."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     k_server = keyring.key_for(sealed.key_version)
-    dek = bytearray(derive_dek(k_user, k_server, sealed.hkdf_salt, sealed.key_version))
+    inner_blob = AESGCM(k_server).decrypt(
+        sealed.aes_nonce, sealed.ciphertext, outer_aad
+    )
+    inner_nonce, c_inner = inner_blob[:NONCE_LEN], inner_blob[NONCE_LEN:]
+
+    inner_key = derive_inner_key(k_user, sealed.hkdf_salt)
     try:
-        return AESGCM(dek).decrypt(sealed.aes_nonce, sealed.ciphertext, aad)
+        return AESGCM(inner_key).decrypt(inner_nonce, c_inner, inner_aad)
     finally:
-        zeroize(dek)
+        zeroize(inner_key)
 
 
-def open_credential_with_dek(
-    sealed: SealedCredential, *, dek: bytes, aad: bytes
+def open_two_layer_with_inner_key(
+    sealed: SealedCredential,
+    *,
+    inner_key: bytes,
+    keyring: ServerKeyring,
+    inner_aad: bytes,
+    outer_aad: bytes,
 ) -> bytes:
-    """Open a v2 envelope with an already-derived ``DEK``.
+    """Open a two-layer envelope with a cached inner key (unlock read path).
 
-    Used on the MCP read path, where the ``DEK`` comes from the shared unlock
-    cache/records instead of a freshly supplied ``K_user``.  The caller's buffer
-    is left untouched; a scratch copy is zeroized here.
+    The outer layer still needs ``K_server`` from the keyring; only the
+    user-gated inner key comes from the in-memory unlock cache.  The caller's
+    buffer is left untouched; a scratch copy is zeroized here.
     """
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    scratch = bytearray(dek)
+    k_server = keyring.key_for(sealed.key_version)
+    inner_blob = AESGCM(k_server).decrypt(
+        sealed.aes_nonce, sealed.ciphertext, outer_aad
+    )
+    inner_nonce, c_inner = inner_blob[:NONCE_LEN], inner_blob[NONCE_LEN:]
+
+    scratch = bytearray(inner_key)
     try:
-        return AESGCM(scratch).decrypt(sealed.aes_nonce, sealed.ciphertext, aad)
+        return AESGCM(scratch).decrypt(inner_nonce, c_inner, inner_aad)
     finally:
         zeroize(scratch)
+
+
+def rewrap_outer(
+    sealed: SealedCredential,
+    *,
+    keyring: ServerKeyring,
+    to_version: int,
+    outer_aad_from: bytes,
+    outer_aad_to: bytes,
+) -> SealedCredential:
+    """Re-wrap a two-layer envelope's outer layer under a new ``K_server``.
+
+    Only the outer layer changes: ``C_inner`` (and the inner salt) is carried
+    over untouched, so this needs no ``K_user`` and no passphrase.  The
+    ``outer_aad_from`` / ``outer_aad_to`` must be built for the envelope's
+    current ``key_version`` and ``to_version`` respectively.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    k_from = keyring.key_for(sealed.key_version)
+    inner_blob = AESGCM(k_from).decrypt(
+        sealed.aes_nonce, sealed.ciphertext, outer_aad_from
+    )
+    k_to = keyring.key_for(to_version)
+    outer_nonce = os.urandom(NONCE_LEN)
+    c_outer = AESGCM(k_to).encrypt(outer_nonce, inner_blob, outer_aad_to)
+    return SealedCredential(
+        key_version=int(to_version),
+        hkdf_salt=sealed.hkdf_salt,
+        aes_nonce=outer_nonce,
+        ciphertext=c_outer,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Unlock wrapping
 #
-# When a user unlocks, the MCP server derives each credential's DEK and wraps it
-# under a *fresh random key generated for that unlock* -- never ``K_server`` --
-# held only in the server's memory.  The wrap keeps a plaintext DEK out of a
-# long-lived cache buffer; nothing here is ever persisted.
+# When a user unlocks, the MCP server derives each credential's user-gated key
+# (the inner key) and wraps it under a *fresh random key generated for that
+# unlock* -- never ``K_server`` -- held only in the server's memory.  The wrap
+# keeps a plaintext key out of a long-lived cache buffer; nothing here is ever
+# persisted.
 # ---------------------------------------------------------------------------
 
 #: AAD prefix for wrapped DEKs, so a wrap cannot be replayed to another row.
@@ -340,47 +441,66 @@ def unwrap_dek(
 # ---------------------------------------------------------------------------
 # Passphrase verification blob
 #
-# A known marker sealed under the same DEK as credentials.  Decrypting it
-# successfully proves the supplied K_user (and therefore the passphrase) is
-# correct.  Because the marker is a ciphertext (not a hash of K_user), a
-# database-only breach does not enable offline passphrase guessing — K_server
-# is required too.
+# A known marker sealed under the *two-layer* scheme.  Decrypting it proves the
+# supplied K_user (and therefore the passphrase) is correct.  Because the marker
+# is a ciphertext (not a hash of K_user) that additionally requires K_server, a
+# database-only breach does not enable offline passphrase guessing.
 # ---------------------------------------------------------------------------
 
 #: Known plaintext sealed into the check blob.
 CHECK_MARKER = b"MCP-PASS-CHECK-v1"
 
-#: AAD prefix for the check blob (binds it to a specific ``sub``).
-_CHECK_AAD_PREFIX = b"db-cred-pass-check-v1:"
+#: Two-layer AAD prefixes for the check blob (bind it to a specific ``sub``).
+_CHECK_INNER_AAD_PREFIX = b"db-cred-check-inner-v1:"
+_CHECK_OUTER_AAD_PREFIX = b"db-cred-check-outer-v1:"
 
 
-def _check_aad(sub: str) -> bytes:
-    return _CHECK_AAD_PREFIX + sub.encode("utf-8")
+def _check_inner_aad(sub: str) -> bytes:
+    return _CHECK_INNER_AAD_PREFIX + sub.encode("utf-8")
+
+
+def _check_outer_aad(sub: str, key_version: object) -> bytes:
+    return _CHECK_OUTER_AAD_PREFIX + _length_prefixed(sub) + _length_prefixed(
+        key_version
+    )
 
 
 def seal_check_blob(
     *, k_user: bytes, keyring: ServerKeyring, sub: str
 ) -> SealedCredential:
-    """Seal the check marker so it can only be opened by the correct K_user."""
-    return seal_credential(
+    """Seal the check marker (two-layer) so only the correct K_user opens it."""
+    version = keyring.active_version
+    if version is None:
+        raise RuntimeError(
+            f"no active server key version configured ({ACTIVE_VERSION_ENV})"
+        )
+    return seal_two_layer(
         plaintext=CHECK_MARKER,
         k_user=k_user,
         keyring=keyring,
-        aad=_check_aad(sub),
+        inner_aad=_check_inner_aad(sub),
+        outer_aad=_check_outer_aad(sub, version),
+        key_version=version,
     )
 
 
 def open_check_blob(
     sealed: SealedCredential, *, k_user: bytes, keyring: ServerKeyring, sub: str
 ) -> bool:
-    """Return ``True`` if ``sealed`` decrypts to the check marker.
+    """Return ``True`` if the two-layer check blob decrypts to the check marker.
 
     A wrong K_user (or tampered blob) raises ``InvalidTag``; any failure is
     reported as ``False`` so callers get a simple pass/fail.
     """
     try:
         return (
-            open_credential(sealed, k_user=k_user, keyring=keyring, aad=_check_aad(sub))
+            open_two_layer(
+                sealed,
+                k_user=k_user,
+                keyring=keyring,
+                inner_aad=_check_inner_aad(sub),
+                outer_aad=_check_outer_aad(sub, sealed.key_version),
+            )
             == CHECK_MARKER
         )
     except Exception:  # noqa: BLE001 - any failure means the passphrase is wrong

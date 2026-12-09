@@ -5,6 +5,7 @@ The MCP server keeps its connection registry in a small "meta" schema
 
 * ``connections``       - connection profiles (endpoint / port / database ...)
 * ``connection_users``  - the database users (credentials) of a profile
+* ``user_keys``         - per-user Argon2id salt and passphrase check blob
 
 The schema is **read-only** from the server's point of view: rows are written by
 an external provisioning process.  This module only reads them and decrypts the
@@ -26,15 +27,17 @@ from pytidb.ext.mcp.crypto import (
     SALT_LEN,
     SealedCredential,
     ServerKeyring,
-    build_aad,
-    derive_dek,
+    build_inner_aad,
+    build_outer_aad,
+    derive_inner_key,
     deserialize_sealed,
     keyring_from_env,
     open_check_blob,
-    open_credential,
-    open_credential_with_dek,
+    open_two_layer,
+    open_two_layer_with_inner_key,
+    rewrap_outer,
     seal_check_blob,
-    seal_credential,
+    seal_two_layer,
     serialize_sealed,
     unwrap_dek,
     wrap_dek,
@@ -46,53 +49,52 @@ log = logging.getLogger("yomo_mcp_server.store")
 #: Database holding the meta tables.  Overridable with ``YOMO_MCP_META_DATABASE``.
 DEFAULT_META_DATABASE = "yomo_mcp_meta"
 
-#: Default idle TTL (seconds) for an unlock before its DEKs are dropped.
-DEFAULT_DEK_TTL_SECONDS = 1800
-
-#: Environment override for the unlock idle TTL, in seconds.
-DEK_TTL_ENV = "YOMO_MCP_DEK_TTL_SECONDS"
-
-
-def default_unlock_ttl_seconds() -> int:
-    """Return the configured unlock idle TTL, in seconds."""
-    return int(os.getenv(DEK_TTL_ENV, DEFAULT_DEK_TTL_SECONDS))
-
 
 class CredentialLockedError(RuntimeError):
-    """A v2 credential was requested without an unlock for its owner."""
+    """A sealed credential was requested without an unlock for its owner."""
 
 
 @dataclass
 class _UnlockSession:
-    """One user's live unlock: a per-unlock wrapping key and their wrapped DEKs."""
+    """One user's live unlock: a per-unlock wrapping key and their wrapped keys."""
 
     kek: bytearray  # 32-byte random key, generated per unlock -- never K_server
-    entries: dict[int, tuple[bytearray, int]]  # cred_id -> (wrapped_dek, version)
-    expires_at: float
+    # cred_id -> (wrapped_key, key_version)
+    entries: dict[int, tuple[bytearray, int]]
+    expires_at: Optional[float]  # monotonic deadline; ``None`` means never
 
 
 class UnlockStore:
-    """Process-wide, RAM-only store of unlocked per-credential ``DEK`` values.
+    """Process-wide, RAM-only store of unlocked per-credential inner keys.
 
-    An unlock derives each of the owner's DEKs once and immediately re-wraps it
-    under a **fresh random key** (the session ``kek``) generated for that unlock
-    -- never ``K_server`` and never persisted.  Both the ``kek`` and the wrapped
-    DEKs live only in this process's memory, keyed by ``sub`` so one user's
-    unlock can never satisfy another's request, and are zeroized when their idle
-    TTL lapses, on :meth:`lock` / :meth:`clear`, or at process exit.
+    An unlock derives each of the owner's user-gated inner keys once and
+    immediately re-wraps it under a **fresh random key** (the session ``kek``)
+    generated for that unlock -- never ``K_server`` and never persisted.  Both
+    the ``kek`` and the wrapped keys live only in this process's memory, keyed
+    by ``sub`` so one user's unlock can never satisfy another's request, and are
+    zeroized when their TTL lapses, on :meth:`lock` / :meth:`clear`, or at
+    process exit.
+
+    The TTL is **absolute**: the deadline is fixed at unlock time and is never
+    refreshed by reads, so a session auto-locks once the chosen window elapses.
+    A TTL of ``None`` (or any non-positive value) means *forever* -- the session
+    stays unlocked until a manual lock or process exit.
     """
 
-    def __init__(self, ttl_seconds: Optional[float] = None):
-        if ttl_seconds is None:
-            ttl_seconds = float(default_unlock_ttl_seconds())
-        self._ttl = max(0.0, float(ttl_seconds))
+    def __init__(self) -> None:
         self._sessions: dict[str, _UnlockSession] = {}
         self._lock = threading.Lock()
 
-    @property
-    def ttl_seconds(self) -> float:
-        """The idle TTL applied to each unlock, in seconds."""
-        return self._ttl
+    @staticmethod
+    def _deadline(ttl_seconds: Optional[float]) -> Optional[float]:
+        """Absolute monotonic deadline for a TTL, or ``None`` for *forever*."""
+        if ttl_seconds is None or float(ttl_seconds) <= 0:
+            return None
+        return time.monotonic() + float(ttl_seconds)
+
+    @staticmethod
+    def _is_expired(session: _UnlockSession) -> bool:
+        return session.expires_at is not None and time.monotonic() >= session.expires_at
 
     def put_session(
         self,
@@ -103,31 +105,33 @@ class UnlockStore:
         ttl_seconds: Optional[float] = None,
     ) -> None:
         """Install (replacing any previous) the unlock session for ``sub``."""
-        ttl = self._ttl if ttl_seconds is None else max(0.0, float(ttl_seconds))
         session = _UnlockSession(
             kek=bytearray(kek),
             entries={
                 int(cred_id): (bytearray(wrapped), int(version))
                 for cred_id, (wrapped, version) in entries.items()
             },
-            expires_at=time.monotonic() + ttl,
+            expires_at=self._deadline(ttl_seconds),
         )
         with self._lock:
             self._drop(sub)
             self._sessions[sub] = session
 
-    def get_dek(self, sub: str, cred_id: int, key_version: int) -> Optional[bytearray]:
-        """Return a live DEK for one of ``sub``'s credentials, unwrapping on demand.
+    def get_key(
+        self, sub: str, cred_id: int, key_version: int
+    ) -> Optional[bytearray]:
+        """Return a live inner key for one of ``sub``'s credentials.
 
         Returns a freshly allocated :class:`bytearray` the caller must zeroize
-        after use, or ``None`` when there is no live unlock for that credential.
-        A successful read refreshes the session's idle deadline.
+        after use, or ``None`` when there is no live unlock for that credential
+        (or the cached entry was sealed under a different version).  The
+        absolute deadline is not refreshed by reads.
         """
         with self._lock:
             session = self._sessions.get(sub)
             if session is None:
                 return None
-            if time.monotonic() >= session.expires_at:
+            if self._is_expired(session):
                 self._drop(sub)
                 return None
             entry = session.entries.get(int(cred_id))
@@ -135,7 +139,7 @@ class UnlockStore:
                 return None
             wrapped, version = entry
             try:
-                dek = bytearray(
+                key = bytearray(
                     unwrap_dek(
                         wrapped=wrapped,
                         kek=session.kek,
@@ -145,26 +149,42 @@ class UnlockStore:
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - a bad entry just misses
-                log.warning("failed to unwrap DEK for cred %s: %s", cred_id, exc)
+                log.warning("failed to unwrap key for cred %s: %s", cred_id, exc)
                 return None
-            session.expires_at = time.monotonic() + self._ttl
-            return dek
+            return key
 
     def list_unlocked(self, sub: str) -> list[int]:
-        """Return the credential ids with a live (non-expired) DEK for ``sub``."""
+        """Return the credential ids with a live (non-expired) key for ``sub``."""
         with self._lock:
             session = self._sessions.get(sub)
             if session is None:
                 return []
-            if time.monotonic() >= session.expires_at:
+            if self._is_expired(session):
                 self._drop(sub)
                 return []
             return sorted(session.entries)
 
+    def remaining_seconds(self, sub: str) -> Optional[int]:
+        """Seconds until ``sub``'s unlock auto-locks, or ``None`` if *forever*.
+
+        Returns ``None`` when there is no live session or the session never
+        expires; auto-locks (and drops) an already-expired session first.
+        """
+        with self._lock:
+            session = self._sessions.get(sub)
+            if session is None:
+                return None
+            if self._is_expired(session):
+                self._drop(sub)
+                return None
+            if session.expires_at is None:
+                return None
+            return max(0, int(session.expires_at - time.monotonic()))
+
     def lock(self, sub: str, cred_id: Optional[int] = None) -> int:
         """Drop and zeroize ``sub``'s unlock session (or a single credential).
 
-        With ``cred_id`` set only that credential's wrapped DEK is dropped
+        With ``cred_id`` set only that credential's wrapped key is dropped
         (returns 0 or 1); otherwise the whole session is dropped.  Used by the
         MCP server's ``/lock`` route so a user can remove a password from memory
         again.
@@ -187,9 +207,8 @@ class UnlockStore:
 
     def evict_expired(self) -> int:
         """Drop and zeroize every expired session; returns how many were removed."""
-        now = time.monotonic()
         with self._lock:
-            expired = [s for s, x in self._sessions.items() if now >= x.expires_at]
+            expired = [s for s, x in self._sessions.items() if self._is_expired(x)]
             for sub in expired:
                 self._drop(sub)
         return len(expired)
@@ -305,15 +324,12 @@ class MetaStore:
         return rows[0] if rows else None
 
     def list_connection_users(self, db_id: int) -> list[dict]:
-        """List the database users of a connection profile, credentials masked."""
-        rows = self._client.query(
+        """List the database users of a connection profile (credentials omitted)."""
+        return self._client.query(
             "SELECT id, pt_id, user_name, description FROM connection_users "
             "WHERE pt_id = :pt_id ORDER BY id",
             {"pt_id": db_id},
         ).to_list()
-        for row in rows:
-            row["masked_credentials"] = "****"
-        return rows
 
     def resolve(
         self, user_id: int, *, k_user: Optional[bytes] = None
@@ -321,8 +337,9 @@ class MetaStore:
         """Resolve a database user id into the info needed to connect.
 
         The row is opened with an explicit ``k_user`` when given, otherwise from
-        the DEK cache / a shared unlock record; if neither is available it raises
-        :class:`CredentialLockedError` so the caller can prompt for an unlock.
+        the cached user key / a shared unlock record; if neither is available it
+        raises :class:`CredentialLockedError` so the caller can prompt for an
+        unlock.
         """
         rows = self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, "
@@ -347,12 +364,12 @@ class MetaStore:
         )
 
     def _open_password(self, row: dict, k_user: Optional[bytes]) -> str:
-        """Open a credential row.
+        """Open a two-layer credential row (inner-then-outer).
 
-        The row is opened with an explicitly supplied ``k_user`` (the admin write
-        path) or, on the MCP read path, with the DEK held in this process's
-        :class:`UnlockStore` from the owner's last unlock; without either the row
-        stays locked.
+        The row is opened with an explicitly supplied ``k_user`` (the admin
+        write/verify path) or, on the MCP read path, with the user-gated inner
+        key held in this process's :class:`UnlockStore` from the owner's last
+        unlock; without either the row stays locked.
         """
         sealed = SealedCredential(
             key_version=int(row["cred_key_version"]),
@@ -360,32 +377,59 @@ class MetaStore:
             aes_nonce=bytes(row["aes_nonce"]),
             ciphertext=bytes(row["ciphertext"]),
         )
-        aad = self._row_aad(row)
-
+        inner_aad = self._row_inner_aad(row)
+        outer_aad = self._row_outer_aad(row)
         if k_user is not None:
-            return open_credential(
-                sealed, k_user=k_user, keyring=self._keyring, aad=aad
+            return open_two_layer(
+                sealed,
+                k_user=k_user,
+                keyring=self._keyring,
+                inner_aad=inner_aad,
+                outer_aad=outer_aad,
             ).decode("utf-8")
-
-        dek = self._unlock_store.get_dek(
+        inner_key = self._unlock_store.get_key(
             row["sub"], int(row["user_id"]), sealed.key_version
         )
-        if dek is None:
+        if inner_key is None:
             raise CredentialLockedError(
                 f"credential {row['user_id']} is locked; unlock it first"
             )
         try:
-            return open_credential_with_dek(sealed, dek=dek, aad=aad).decode("utf-8")
+            return open_two_layer_with_inner_key(
+                sealed,
+                inner_key=inner_key,
+                keyring=self._keyring,
+                inner_aad=inner_aad,
+                outer_aad=outer_aad,
+            ).decode("utf-8")
         finally:
-            zeroize(dek)
+            zeroize(inner_key)
 
     @staticmethod
-    def _row_aad(row: dict) -> bytes:
-        """Rebuild the AAD that binds a row's ciphertext to its context."""
-        return build_aad(
+    def _row_inner_aad(row: dict) -> bytes:
+        """Rebuild the inner-layer AAD that binds a row's context (two-layer)."""
+        return build_inner_aad(
             sub=row["sub"],
             cred_id=row["user_id"],
-            key_version=row["cred_key_version"],
+            db_type=row["db_type"],
+            endpoint=row["endpoint"],
+            port=row["port"],
+            db_name=row["db_name"],
+            user_name=row["user_name"],
+        )
+
+    def _row_outer_aad(self, row: dict, key_version: object = None) -> bytes:
+        """Rebuild the outer-layer AAD that binds a row's context (two-layer).
+
+        ``key_version`` defaults to the row's stored version; pass an explicit
+        value to build the AAD for a *target* ``K_server`` version (rotation).
+        """
+        return build_outer_aad(
+            sub=row["sub"],
+            cred_id=row["user_id"],
+            key_version=(
+                row["cred_key_version"] if key_version is None else key_version
+            ),
             db_type=row["db_type"],
             endpoint=row["endpoint"],
             port=row["port"],
@@ -461,7 +505,7 @@ class MetaStore:
         """Verify ``k_user`` against the stored check blob.
 
         If no check blob exists yet (first save), seed it from ``k_user`` and
-        return ``True``.  Otherwise return whether the blob opens.
+        return ``True``.
         """
         stored = self.get_k_user_check(sub)
         if stored is None:
@@ -482,7 +526,7 @@ class MetaStore:
         description: str = "",
         key_version: Optional[int] = None,
     ) -> int:
-        """Insert a database user sealed with the split-key (v2) envelope.
+        """Insert a database user sealed with the two-layer envelope.
 
         The envelope binds ``cred_id`` in its AAD, so the row is inserted first
         and its ciphertext written in a second statement inside the same
@@ -495,14 +539,11 @@ class MetaStore:
         with self._client.session():
             self._client.execute(
                 "INSERT INTO connection_users "
-                "(pt_id, user_name, masked_credentials, description, "
-                " cred_key_version, ciphertext) "
-                "VALUES (:pt_id, :user_name, :masked_credentials, :description, "
-                "        :version, :empty)",
+                "(pt_id, user_name, description, cred_key_version, ciphertext) "
+                "VALUES (:pt_id, :user_name, :description, :version, :empty)",
                 {
                     "pt_id": pt_id,
                     "user_name": user_name,
-                    "masked_credentials": b"",
                     "description": description,
                     "version": version,
                     "empty": b"",
@@ -510,11 +551,14 @@ class MetaStore:
                 raise_error=True,
             )
             user_id = int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
-            sealed = seal_credential(
+            sealed = seal_two_layer(
                 plaintext=password.encode("utf-8"),
                 k_user=k_user,
                 keyring=self._keyring,
-                aad=self._insert_aad(
+                inner_aad=self._insert_inner_aad(
+                    profile=profile, user_id=user_id, user_name=user_name
+                ),
+                outer_aad=self._insert_outer_aad(
                     profile=profile,
                     user_id=user_id,
                     user_name=user_name,
@@ -545,16 +589,19 @@ class MetaStore:
         description: str = "",
         key_version: Optional[int] = None,
     ) -> None:
-        """Re-seal an existing database user with a fresh v2 envelope."""
+        """Re-seal an existing database user with a fresh two-layer envelope."""
         profile = self.get_connection_user_profile(user_id)
         if profile is None:
             raise ValueError(f"No database user with id {user_id}")
         version = self._keyring.active_version if key_version is None else key_version
-        sealed = seal_credential(
+        sealed = seal_two_layer(
             plaintext=password.encode("utf-8"),
             k_user=k_user,
             keyring=self._keyring,
-            aad=self._insert_aad(
+            inner_aad=self._insert_inner_aad(
+                profile=profile, user_id=user_id, user_name=user_name
+            ),
+            outer_aad=self._insert_outer_aad(
                 profile=profile,
                 user_id=user_id,
                 user_name=user_name,
@@ -565,13 +612,12 @@ class MetaStore:
         with self._client.session():
             self._client.execute(
                 "UPDATE connection_users SET user_name = :user_name, "
-                "masked_credentials = :empty, cred_key_version = :version, "
+                "cred_key_version = :version, "
                 "hkdf_salt = :s, aes_nonce = :n, ciphertext = :c, "
                 "description = :description WHERE id = :id",
                 {
                     "id": user_id,
                     "user_name": user_name,
-                    "empty": b"",
                     "version": version,
                     "s": sealed.hkdf_salt,
                     "n": sealed.aes_nonce,
@@ -593,11 +639,24 @@ class MetaStore:
         return rows[0] if rows else None
 
     @staticmethod
-    def _insert_aad(
+    def _insert_inner_aad(*, profile: dict, user_id: int, user_name: str) -> bytes:
+        """Build the inner-layer AAD for a write, from the profile + row id."""
+        return build_inner_aad(
+            sub=profile["sub"],
+            cred_id=user_id,
+            db_type=profile["db_type"],
+            endpoint=profile["endpoint"],
+            port=profile["port"],
+            db_name=profile["db_name"],
+            user_name=user_name,
+        )
+
+    @staticmethod
+    def _insert_outer_aad(
         *, profile: dict, user_id: int, user_name: str, key_version: int
     ) -> bytes:
-        """Build the AAD for a write, from the profile context + the row id."""
-        return build_aad(
+        """Build the outer-layer AAD for a write, from the profile + row id."""
+        return build_outer_aad(
             sub=profile["sub"],
             cred_id=user_id,
             key_version=key_version,
@@ -672,7 +731,7 @@ class MetaStore:
     # Unlock (RAM-only) ------------------------------------------------------
 
     def list_credential_envelopes(self, sub: str) -> list[dict]:
-        """List the v2 credential envelopes owned by ``sub`` (id/version/salt)."""
+        """List the credential envelopes owned by ``sub`` (id/version/salt)."""
         return self._client.query(
             "SELECT u.id AS user_id, u.cred_key_version, u.hkdf_salt "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
@@ -704,17 +763,19 @@ class MetaStore:
         cred_ids: Optional[list[int]] = None,
         ttl_seconds: Optional[float] = None,
     ) -> int:
-        """Derive and cache, in memory only, the DEKs for ``sub``'s credentials.
+        """Derive and cache, in memory only, the inner keys for ``sub``'s rows.
 
-        ``K_user`` is used only long enough to derive each DEK and is never
-        stored.  Every DEK is immediately re-wrapped under a fresh random key
-        generated for this unlock (never ``K_server``) and held in the
-        process-wide :class:`UnlockStore`.  Returns how many were unlocked.
+        ``K_user`` is used only long enough to derive each user-gated inner key
+        and is never stored.  Every key is immediately re-wrapped under a fresh
+        random key generated for this unlock (never ``K_server``) and held in
+        the process-wide :class:`UnlockStore`.  Returns how many were unlocked.
 
         ``cred_ids`` selects a subset of the owner's credentials to unlock;
         when omitted every credential owned by ``sub`` is unlocked.  An unknown
         or non-owned id is silently ignored (it simply is not unlocked).  The
-        resulting session replaces any previous unlock for ``sub``.
+        resulting session replaces any previous unlock for ``sub``.  ``ttl_seconds``
+        sets the absolute window after which the session auto-locks; ``None``
+        means *forever*.
         """
         wanted = None if cred_ids is None else {int(c) for c in cred_ids}
         kek = os.urandom(KEY_LEN)
@@ -724,26 +785,88 @@ class MetaStore:
             if wanted is not None and cred_id not in wanted:
                 continue
             version = int(row["cred_key_version"])
-            try:
-                k_server = self._keyring.key_for(version)
-            except KeyError as exc:
-                log.warning("cannot unlock credential %s: %s", cred_id, exc)
-                continue
-            dek = bytearray(
-                derive_dek(k_user, k_server, bytes(row["hkdf_salt"]), version)
-            )
+            # The inner key needs only K_user; K_server is applied at read time
+            # from the keyring, so a later rotation does not invalidate a live
+            # unlock.
+            key = derive_inner_key(k_user, bytes(row["hkdf_salt"]))
             try:
                 wrapped = wrap_dek(
-                    dek=dek,
+                    dek=key,
                     kek=kek,
                     sub=sub,
                     cred_id=cred_id,
                     key_version=version,
                 )
             finally:
-                zeroize(dek)
+                zeroize(key)
             entries[cred_id] = (wrapped, version)
         self._unlock_store.put_session(
             sub, kek=kek, entries=entries, ttl_seconds=ttl_seconds
         )
         return len(entries)
+
+    # Rotation ---------------------------------------------------------------
+
+    def _joined_credential_rows(self, sub: Optional[str] = None) -> list[dict]:
+        """Return credential rows joined with the profile context they bind.
+
+        Includes ``user_id`` so callers can rebuild the AAD; optionally filtered
+        to a single owner.
+        """
+        where = "u.ciphertext IS NOT NULL"
+        params: dict[str, object] = {}
+        if sub is not None:
+            where += " AND c.sub = :sub"
+            params["sub"] = sub
+        return self._client.query(
+            "SELECT u.id AS user_id, u.cred_key_version, u.hkdf_salt, "
+            "       u.aes_nonce, u.ciphertext, "
+            "       c.sub, c.endpoint, c.port, c.db_name, c.db_type, u.user_name "
+            "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
+            f"WHERE {where}",
+            params,
+        ).to_list()
+
+    def rewrap_all(self, *, to_version: int, sub: Optional[str] = None) -> int:
+        """Re-wrap every row's outer layer under ``to_version``.
+
+        This is the passphrase-free ``K_server`` rotation: only ``C_outer`` is
+        rewritten (old version -> ``to_version``); ``C_inner`` and its salt are
+        carried over untouched.  Both versions must be present in the keyring
+        (``K_SERVER_V<old>`` and ``K_SERVER_V<to_version>``).  Returns the number
+        of rows re-wrapped; already-current rows are skipped.
+        """
+        rows = self._joined_credential_rows(sub)
+        count = 0
+        for row in rows:
+            from_version = int(row["cred_key_version"])
+            if from_version == int(to_version):
+                continue
+            sealed = SealedCredential(
+                key_version=from_version,
+                hkdf_salt=bytes(row["hkdf_salt"]),
+                aes_nonce=bytes(row["aes_nonce"]),
+                ciphertext=bytes(row["ciphertext"]),
+            )
+            re_sealed = rewrap_outer(
+                sealed,
+                keyring=self._keyring,
+                to_version=to_version,
+                outer_aad_from=self._row_outer_aad(row, from_version),
+                outer_aad_to=self._row_outer_aad(row, to_version),
+            )
+            with self._client.session():
+                self._client.execute(
+                    "UPDATE connection_users SET cred_key_version = :v, "
+                    "aes_nonce = :n, ciphertext = :c WHERE id = :id",
+                    {
+                        "id": int(row["user_id"]),
+                        "v": re_sealed.key_version,
+                        "n": re_sealed.aes_nonce,
+                        "c": re_sealed.ciphertext,
+                    },
+                    raise_error=True,
+                )
+            count += 1
+        return count
+

@@ -47,7 +47,17 @@ async function request<T>(
     return undefined as T
   }
   const text = await response.text()
-  const body = text ? JSON.parse(text) : null
+  // A failed request can carry a non-JSON body (e.g. a plain-text 500 from the
+  // ASGI server); parse defensively so we surface the body instead of throwing
+  // "Unexpected token ... is not valid JSON".
+  let body: any = null
+  if (text) {
+    try {
+      body = JSON.parse(text)
+    } catch {
+      body = null
+    }
+  }
   if (!response.ok) {
     const detail = body?.detail
     const code =
@@ -58,7 +68,7 @@ async function request<T>(
       typeof detail === 'string'
         ? detail
         : (typeof detail === 'object' && detail !== null ? detail.message : null) ??
-          response.statusText
+          (text || response.statusText)
     throw new ApiError(response.status, message, code)
   }
   return body as T
@@ -127,10 +137,14 @@ export const api = {
       body: JSON.stringify({ k_user: kUser }),
     }),
 
-  unlock: (token: string, kUser: string, userIds?: number[]) =>
+  unlock: (token: string, kUser: string, userIds?: number[], ttlSeconds?: number) =>
     request<UnlockResult>(token, '/api/unlock', {
       method: 'POST',
-      body: JSON.stringify({ k_user: kUser, user_ids: userIds ?? null }),
+      body: JSON.stringify({
+        k_user: kUser,
+        user_ids: userIds ?? null,
+        ttl_seconds: ttlSeconds ?? null,
+      }),
     }),
 
   lock: (token: string, userIds?: number[]) =>

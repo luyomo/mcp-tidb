@@ -78,10 +78,6 @@ class AdminService:
         profile = self._owned_connection(sub, int(user["pt_id"]))
         return profile, user
 
-    @staticmethod
-    def _masked(user: dict[str, Any]) -> dict[str, Any]:
-        return {**user, "masked_credentials": "****"}
-
     # -- connection test -----------------------------------------------------
 
     def test_connection(
@@ -113,7 +109,7 @@ class AdminService:
     def test_saved_connection(self, sub: str, db_id: int, k_user: bytes) -> str:
         """Test a saved connection by decrypting its stored credential.
 
-        Opens the (split-key) stored password with the caller-supplied
+        Opens the (two-layer) stored password with the caller-supplied
         ``k_user`` and runs a live connection test.  The connection's first
         saved credential is used.
         """
@@ -250,7 +246,7 @@ class AdminService:
         )
         user = self._meta.get_connection_user(user_id)
         assert user is not None
-        return self._masked(user)
+        return user
 
     def update_user(
         self,
@@ -295,7 +291,7 @@ class AdminService:
             )
         updated = self._meta.get_connection_user(user_id)
         assert updated is not None
-        return self._masked(updated)
+        return updated
 
     def delete_user(self, sub: str, user_id: int) -> None:
         self._owned_user(sub, user_id)

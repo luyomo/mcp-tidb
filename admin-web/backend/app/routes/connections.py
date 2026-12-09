@@ -141,14 +141,19 @@ def unlock(
     """Unlock the caller's credentials on the MCP server (proxy).
 
     ``user_ids`` selects which credentials to unlock; when omitted every
-    credential the caller owns is unlocked.
+    credential the caller owns is unlocked.  ``ttl_seconds`` is the absolute
+    window after which the unlock auto-locks (omit or 0 for forever).
     """
     try:
         data = _proxy_mcp(
             request,
             token,
             "/unlock",
-            body={"k_user": payload.k_user, "user_ids": payload.user_ids},
+            body={
+                "k_user": payload.k_user,
+                "user_ids": payload.user_ids,
+                "ttl_seconds": payload.ttl_seconds,
+            },
         )
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
@@ -178,9 +183,9 @@ def lock(
 ) -> LockResult:
     """Lock the caller's credentials on the MCP server (proxy).
 
-    Drops the derived DEKs from the MCP server's memory.  ``user_ids`` selects
-    which credentials to lock; when omitted every credential the caller owns is
-    locked.
+    Drops the derived inner keys from the MCP server's memory.  ``user_ids``
+    selects which credentials to lock; when omitted every credential the caller
+    owns is locked.
     """
     try:
         data = _proxy_mcp(request, token, "/lock", body={"user_ids": payload.user_ids})

@@ -56,7 +56,6 @@ class ConnectionUserOut(BaseModel):
     pt_id: int
     user_name: str
     description: str | None = ""
-    masked_credentials: str = "****"
 
 
 class Argon2SaltOut(BaseModel):
@@ -105,6 +104,12 @@ class UnlockRequest(BaseModel):
     user_ids: list[int] | None = Field(
         None,
         description="Credential ids to unlock; omit to unlock every credential owned",
+    )
+    ttl_seconds: int | None = Field(
+        None,
+        ge=0,
+        description="Absolute seconds before the unlock auto-locks; omit or 0 for "
+        "forever (5 min / 1 hour / 1 day / forever)",
     )
 
 

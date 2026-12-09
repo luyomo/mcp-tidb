@@ -13,7 +13,6 @@ export interface ConnectionUser {
   pt_id: number
   user_name: string
   description: string | null
-  masked_credentials: string
 }
 
 export interface ConnectionPayload {
@@ -71,6 +70,7 @@ export interface UnlockResult {
   ok: boolean
   message: string | null
   credentials: number | null
+  /** Seconds until the unlock auto-locks, or `null` when it never expires. */
   expires_in: number | null
 }
 
