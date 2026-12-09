@@ -140,6 +140,15 @@ class AdminService:
     def list_connections(self, sub: str) -> list[dict[str, Any]]:
         return self._meta.list_connections(sub)
 
+    def list_keys(self, sub: str) -> list[dict[str, Any]]:
+        """List the caller's credential keys with their connection context.
+
+        Each key is a row in ``connection_users`` joined with its profile, so the
+        UI can show which connection a key opens and let the user pick which
+        keys to unlock on the MCP server.
+        """
+        return self._meta.list_keys(sub)
+
     def get_connection(self, sub: str, db_id: int) -> dict[str, Any]:
         return self._owned_connection(sub, db_id)
 

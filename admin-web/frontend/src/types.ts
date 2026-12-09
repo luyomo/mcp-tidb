@@ -73,3 +73,29 @@ export interface UnlockResult {
   credentials: number | null
   expires_in: number | null
 }
+
+export interface LockResult {
+  ok: boolean
+  message: string | null
+  locked: number | null
+}
+
+/** One stored credential (key) and the connection profile it belongs to. */
+export interface KeyInfo {
+  user_id: number
+  pt_id: number
+  user_name: string
+  description: string | null
+  db_name: string
+  db_type: string
+  endpoint: string
+  port: number
+  /** Whether the MCP server currently holds this key in memory. */
+  unlocked: boolean
+}
+
+export interface KeysResult {
+  /** False when the MCP server (unlock state) could not be reached. */
+  unlock_available: boolean
+  keys: KeyInfo[]
+}

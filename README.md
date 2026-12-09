@@ -115,18 +115,54 @@ Claude Code runs the OAuth (PKCE) flow itself — no bridge needed. Cursor and t
 
 ## 4. How your credentials are stored safely
 
-Your database password is **never stored in plaintext**.
+Your database password is **never stored in plaintext at rest**. Credentials are protected with **two-layer encryption** (`Argon2id` → `HKDF-SHA256` + `AES-256-GCM` for the inner user-bound layer, plus a versioned `AES-256-GCM` outer layer under `K_server` for passphrase-free server-key rotation), **Keycloak** authorization (`Client Scopes ∩ User Roles` + MFA), and **transient in-memory session delivery** to the MCP service you select.
 
-- **Two keys, not one.** `K_user` is derived from your master passphrase with **Argon2id**; `K_server` lives in the server's environment. Only the combination produces a usable key.
-- **Combination via HKDF-SHA256** → one unique data-encryption key (DEK) per credential.
-- **AES-256-GCM** encryption, with the ciphertext bound (AAD) to your identity (`sub`), the credential id and the key version — a blob cannot be moved to another user or row.
-- **Neither side can decrypt alone.** The server never sees your passphrase, and a client without the server key cannot open the blob; leaking one key is not enough.
-- **Verified without being stored.** The passphrase is checked against a sealed marker blob, so it is validated but never saved.
-- **Unlocked in memory only.** To reconnect without retyping the passphrase, the server derives each DEK once, immediately re-wraps it under a **fresh random key generated just for that unlock** (never `K_server`), and keeps it **only in the server's RAM**, scoped to you. It expires after an idle timeout and is wiped on expiry, lock, or restart — nothing is ever written to the database.
-- **MFA on every credential write.** Saving or changing a credential requires a **second factor (OTP)**. Keycloak forces MFA at login, and the API rejects any credential write whose token lacks it (`mfa_required`) — a stolen password alone cannot alter your stored credentials.
-- **Scoped access.** Every row belongs to your OIDC `sub`, and each tool checks your permissions (`tidb-mcp:read` / `:write` / `:admin`).
+```mermaid
+flowchart TB
+    subgraph Z1["Zone 1: Admin Page (Browser) — passphrase never leaves"]
+        P["Master passphrase"]
+        SVC["Select MCP service<br/>(TiDB / TiDB Lake / Starter)"]
+        ARG["Argon2id<br/>64 MiB · t=3 · p=1"]
+        P --> ARG
+        ARG --> KU["K_user (32 B)"]
+    end
 
-A forgotten master passphrase cannot be recovered — re-register the credential to reset it.
+    SALT["argon2_salt (16 B)<br/>from meta DB · GET /api/argon2-salt"] --> ARG
+
+    subgraph Z2["Zone 2: Central Credential & Auth Hub (EKS)"]
+        SM["AWS Secrets Manager<br/>(via IRSA / Pod Identity)<br/>K_server (V1, V2, …)"]
+        INNER["Inner Layer (User-Bound)<br/>HKDF-SHA256 → DEK → AES-256-GCM<br/>C_inner + inner AAD"]
+        OUTER["Outer Layer (Server-Key)<br/>AES-256-GCM under K_server<br/>C_outer + outer AAD + key_version"]
+        KU -->|"Sent over TLS on save/unlock<br/>kept in RAM only · never persisted"| INNER
+        INNER --> OUTER
+        SM -->|"Fetched on-demand · zeroized after use<br/>supports V1 → V2 batch re-wrap"| OUTER
+    end
+
+    OUTER --> DB[("Zone 4: Meta Database<br/>argon2_salt · C_outer · key_version<br/>connection metadata only")]
+
+    subgraph Z3["Zone 3: Selected MCP Service (EKS)"]
+        MEM["Transient RAM Only<br/>scoped to (sub, mcp_service_id, session_id, epoch)<br/>wiped on LOCK / idle timeout (30m) / restart"]
+    end
+
+    Z1 -->|"UNLOCK / LOCK + mcp_service_id + Keycloak token"| Z2
+    Z2 -->|"Internal mTLS: scoped session payload<br/>(target + decrypted password in RAM)"| MEM
+    MEM -->|"TLS DB connection"| Z5[("Zone 5: Target Databases")]
+```
+
+The sealed blob in the meta database is the only credential material persisted at rest—the database password, the master passphrase, and K_user are never written to disk or logs (only the non-secret argon2_salt, non-secret connection metadata, and the sealed blob are stored).
+
+The sealed blob in the meta database is the only credential material persisted at rest—the database password, the master passphrase, and `K_user` are never written to disk or logs (only the non-secret `argon2_salt`, non-secret connection metadata, and the sealed blob are stored).
+
+* **Two-layer encryption with separate rotation paths.**
+  * **Inner layer (user-bound):** In your browser, `K_user` is derived from your master passphrase and `argon2_salt` (16 B) using **Argon2id** (`64 MiB`, `t=3`, `p=1`). Your passphrase never leaves the browser. On save or unlock, `K_user` is used with **HKDF-SHA256** and **AES-256-GCM** to produce the user-bound inner ciphertext (`C_inner`), binding your identity (`sub`), `cred_id`, and connection target in `AAD`.
+  * **Outer layer (server-key rotation):** Zone 2 wraps `C_inner` (plus `AAD` and `server_key_version`) in an outer **AES-256-GCM** layer using `K_server` (`K_SERVER_V1`, `V2`, …) fetched on-demand from **AWS Secrets Manager** via **IRSA** or **EKS Pod Identity** (not retained long-term in memory). Because the outer layer is separate, Zone 2 can rotate `K_server` (`V1` → `V2`) by re-wrapping `C_outer` in batches with fresh nonces **without** needing every user's passphrase—while an attacker without `K_user` still cannot decrypt the inner layer.
+* **Context-bound integrity (`AAD`).** Authenticated additional data binds the encrypted record to `sub`, `cred_id`, `key_version`, and the target connection details (`db_type`, `endpoint`, `port`, `db_name`, `user_name`). Moving or tampering with a record causes decryption to fail rather than silently redirecting traffic.
+* **Verified without being stored.** Your passphrase is validated against a verification marker sealed under the inner key derivation path, so it is checked without ever being saved.
+* **Target MCP service selection & scoped session push.** In Zone 1, you choose which MCP service to unlock or lock (such as **TiDB**, **TiDB Lake**, or **Starter**). Zone 2 validates your Keycloak token and unlocks only the credentials mapped to that `mcp_service_id`, pushing a short-lived session payload (`sub`, `session_id`, `mcp_service_id`, `epoch`, `expires_at`, and the target connection fields + decrypted `password`) over **internal mTLS** to that specific Zone 3 MCP service.
+* **Strict transient memory in Zone 3.** Zone 3 holds active session credentials strictly in **RAM** (never on disk, swap, or logs), never receives `K_server`, `K_user`, or your passphrase, and immediately zeroizes and evicts them on `LOCK`, idle timeout (`30 min` default), lease expiration, or pod restart. Nothing is written back to the meta database on unlock or lock.
+* **MFA + Keycloak `Client Scopes ∩ User Roles`.** Keycloak enforces MFA at login, and Zone 2 / Zone 3 verify token signature, expiration, audience, **MFA** status, **User Roles** (what you are permitted to do), and **Client Scopes** (the ceiling allowed for that client application)—for example `creds:read`, `creds:write`, `creds:unlock`, and `mcp:read` / `mcp:write`.
+
+A forgotten master passphrase cannot be recovered—re-register the credential to reset it.
 
 <!--
 TODO (not yet implemented) — Deployment hardening with EKS + IRSA + KMS.

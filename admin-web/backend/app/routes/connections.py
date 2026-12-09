@@ -26,10 +26,14 @@ from ..schemas import (
     ConnectionUserOut,
     ConnectionUserUpdate,
     IdentityOut,
+    KeysOut,
+    LockRequest,
+    LockResult,
     PassphraseVerify,
     PassphraseVerifyOut,
     UnlockRequest,
     UnlockResult,
+    UnlockStatusOut,
 )
 from ..security import get_bearer_token, get_subject, get_subject_mfa
 from ..service import AdminService, ConnectionTestError
@@ -91,6 +95,42 @@ def verify_passphrase(
     return PassphraseVerifyOut(ok=ok)
 
 
+def _proxy_mcp(
+    request: Request,
+    token: str,
+    path: str,
+    *,
+    method: str = "POST",
+    body: dict | None = None,
+) -> dict:
+    """Call the MCP server, replaying the caller's own bearer token.
+
+    The browser never talks to the MCP origin directly (no CORS), so the admin
+    API forwards the caller's access token and the MCP server derives the owner
+    (``sub``) from it.  ``K_user`` is passed through unchanged and never stored.
+    """
+    target = request.app.state.settings.mcp_server_url
+    if not target:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="MCP server URL is not configured (set MCP_ADMIN_MCP_SERVER_URL)",
+        )
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    upstream = urllib.request.Request(
+        f"{target.rstrip('/')}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": _HTTP_USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(upstream, timeout=15.0) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 @router.post("/unlock", response_model=UnlockResult)
 def unlock(
     payload: UnlockRequest,
@@ -100,31 +140,16 @@ def unlock(
 ) -> UnlockResult:
     """Unlock the caller's credentials on the MCP server (proxy).
 
-    Replays the caller's own access token against ``<mcp_server_url>/unlock`` so
-    the browser never has to call the MCP origin directly (no CORS). ``K_user``
-    is passed through unchanged and never stored here.
+    ``user_ids`` selects which credentials to unlock; when omitted every
+    credential the caller owns is unlocked.
     """
-    target = request.app.state.settings.mcp_server_url
-    if not target:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MCP server URL is not configured (set MCP_ADMIN_MCP_SERVER_URL)",
-        )
-    body = json.dumps({"k_user": payload.k_user}).encode("utf-8")
-    request_ = urllib.request.Request(
-        f"{target.rstrip('/')}/unlock",
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {token}",
-            "User-Agent": _HTTP_USER_AGENT,
-        },
-    )
     try:
-        with urllib.request.urlopen(request_, timeout=15.0) as response:
-            data = json.loads(response.read().decode("utf-8"))
+        data = _proxy_mcp(
+            request,
+            token,
+            "/unlock",
+            body={"k_user": payload.k_user, "user_ids": payload.user_ids},
+        )
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
         try:
@@ -141,6 +166,84 @@ def unlock(
         message="Unlocked" if data.get("ok") else data.get("error"),
         credentials=data.get("credentials"),
         expires_in=data.get("expires_in"),
+    )
+
+
+@router.post("/lock", response_model=LockResult)
+def lock(
+    payload: LockRequest,
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    _sub: str = Depends(get_subject),
+) -> LockResult:
+    """Lock the caller's credentials on the MCP server (proxy).
+
+    Drops the derived DEKs from the MCP server's memory.  ``user_ids`` selects
+    which credentials to lock; when omitted every credential the caller owns is
+    locked.
+    """
+    try:
+        data = _proxy_mcp(request, token, "/lock", body={"user_ids": payload.user_ids})
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(detail).get("error", detail)
+        except ValueError:
+            pass
+        return LockResult(
+            ok=False, message=f"MCP server rejected lock ({exc.code}): {detail}"
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return LockResult(ok=False, message=f"Could not reach the MCP server: {exc}")
+    return LockResult(ok=bool(data.get("ok")), locked=data.get("locked"))
+
+
+@router.get("/unlock-status", response_model=UnlockStatusOut)
+def unlock_status(
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    _sub: str = Depends(get_subject),
+) -> UnlockStatusOut:
+    """Report which of the caller's credentials are unlocked on the MCP server."""
+    try:
+        data = _proxy_mcp(request, token, "/unlock-status", method="GET")
+    except HTTPException as exc:
+        return UnlockStatusOut(available=False, message=str(exc.detail))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        return UnlockStatusOut(
+            available=False, message=f"Could not reach the MCP server: {exc}"
+        )
+    return UnlockStatusOut(
+        available=True,
+        unlocked=[int(item) for item in data.get("unlocked", [])],
+        expires_in=data.get("expires_in"),
+    )
+
+
+@router.get("/keys", response_model=KeysOut)
+def list_keys(
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    sub: str = Depends(get_subject),
+    service: AdminService = Depends(get_service),
+) -> KeysOut:
+    """List the caller's keys, each with its connection profile and unlock state.
+
+    The unlock state is read from the MCP server and is best-effort: when it
+    cannot be reached the keys are still returned, all reported as locked.
+    """
+    keys = service.list_keys(sub)
+    unlocked: set[int] = set()
+    available = False
+    try:
+        data = _proxy_mcp(request, token, "/unlock-status", method="GET")
+        unlocked = {int(item) for item in data.get("unlocked", [])}
+        available = True
+    except Exception:  # noqa: BLE001 - status is best-effort, keys still list
+        available = False
+    return KeysOut(
+        unlock_available=available,
+        keys=[{**key, "unlocked": int(key["user_id"]) in unlocked} for key in keys],
     )
 
 

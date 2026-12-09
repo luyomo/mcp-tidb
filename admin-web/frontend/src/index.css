@@ -695,3 +695,59 @@ textarea:focus {
 .narrow {
   width: 110px;
 }
+
+/* ---------- Keys & unlock panel ---------- */
+
+input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.unlock-panel {
+  margin-bottom: 20px;
+}
+
+.unlock-panel .card-head h3 {
+  font-size: 15px;
+}
+
+.checkbox-cell {
+  width: 34px;
+  text-align: center;
+}
+
+.conn-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.conn-cell-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.conn-cell-endpoint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.unlock-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.unlock-actions .field {
+  margin-bottom: 0;
+  flex: 1;
+  min-width: 200px;
+}

@@ -7,6 +7,8 @@ import type {
   ConnectionUser,
   ConnectionUserPayload,
   ConnectionUserUpdatePayload,
+  KeysResult,
+  LockResult,
   PassphraseVerifyResult,
   UnlockResult,
 } from '../types'
@@ -125,9 +127,17 @@ export const api = {
       body: JSON.stringify({ k_user: kUser }),
     }),
 
-  unlock: (token: string, kUser: string) =>
+  unlock: (token: string, kUser: string, userIds?: number[]) =>
     request<UnlockResult>(token, '/api/unlock', {
       method: 'POST',
-      body: JSON.stringify({ k_user: kUser }),
+      body: JSON.stringify({ k_user: kUser, user_ids: userIds ?? null }),
     }),
+
+  lock: (token: string, userIds?: number[]) =>
+    request<LockResult>(token, '/api/lock', {
+      method: 'POST',
+      body: JSON.stringify({ user_ids: userIds ?? null }),
+    }),
+
+  listKeys: (token: string) => request<KeysResult>(token, '/api/keys'),
 }

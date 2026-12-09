@@ -150,10 +150,40 @@ class UnlockStore:
             session.expires_at = time.monotonic() + self._ttl
             return dek
 
-    def lock(self, sub: str) -> None:
-        """Drop and zeroize ``sub``'s unlock session, if any."""
+    def list_unlocked(self, sub: str) -> list[int]:
+        """Return the credential ids with a live (non-expired) DEK for ``sub``."""
         with self._lock:
-            self._drop(sub)
+            session = self._sessions.get(sub)
+            if session is None:
+                return []
+            if time.monotonic() >= session.expires_at:
+                self._drop(sub)
+                return []
+            return sorted(session.entries)
+
+    def lock(self, sub: str, cred_id: Optional[int] = None) -> int:
+        """Drop and zeroize ``sub``'s unlock session (or a single credential).
+
+        With ``cred_id`` set only that credential's wrapped DEK is dropped
+        (returns 0 or 1); otherwise the whole session is dropped.  Used by the
+        MCP server's ``/lock`` route so a user can remove a password from memory
+        again.
+        """
+        with self._lock:
+            session = self._sessions.get(sub)
+            if session is None:
+                return 0
+            if cred_id is None:
+                count = len(session.entries)
+                self._drop(sub)
+                return count
+            entry = session.entries.pop(int(cred_id), None)
+            if entry is None:
+                return 0
+            zeroize(entry[0])
+            if not session.entries:
+                self._drop(sub)
+            return 1
 
     def evict_expired(self) -> int:
         """Drop and zeroize every expired session; returns how many were removed."""
@@ -650,8 +680,29 @@ class MetaStore:
             {"sub": sub},
         ).to_list()
 
+    def list_keys(self, sub: str) -> list[dict]:
+        """List ``sub``'s credential rows joined with their profile context.
+
+        Used by the admin API to show which keys exist, which connection each
+        belongs to, and (with a live unlock) their unlock status.  Rows without
+        a sealed ciphertext are excluded.
+        """
+        return self._client.query(
+            "SELECT u.id AS user_id, u.pt_id, u.user_name, u.description, "
+            "       c.db_name, c.db_type, c.endpoint, c.port "
+            "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
+            "WHERE c.sub = :sub AND u.ciphertext IS NOT NULL "
+            "ORDER BY c.id, u.id",
+            {"sub": sub},
+        ).to_list()
+
     def unlock(
-        self, sub: str, k_user: bytes, *, ttl_seconds: Optional[float] = None
+        self,
+        sub: str,
+        k_user: bytes,
+        *,
+        cred_ids: Optional[list[int]] = None,
+        ttl_seconds: Optional[float] = None,
     ) -> int:
         """Derive and cache, in memory only, the DEKs for ``sub``'s credentials.
 
@@ -659,15 +710,24 @@ class MetaStore:
         stored.  Every DEK is immediately re-wrapped under a fresh random key
         generated for this unlock (never ``K_server``) and held in the
         process-wide :class:`UnlockStore`.  Returns how many were unlocked.
+
+        ``cred_ids`` selects a subset of the owner's credentials to unlock;
+        when omitted every credential owned by ``sub`` is unlocked.  An unknown
+        or non-owned id is silently ignored (it simply is not unlocked).  The
+        resulting session replaces any previous unlock for ``sub``.
         """
+        wanted = None if cred_ids is None else {int(c) for c in cred_ids}
         kek = os.urandom(KEY_LEN)
         entries: dict[int, tuple[bytes, int]] = {}
         for row in self.list_credential_envelopes(sub):
+            cred_id = int(row["user_id"])
+            if wanted is not None and cred_id not in wanted:
+                continue
             version = int(row["cred_key_version"])
             try:
                 k_server = self._keyring.key_for(version)
             except KeyError as exc:
-                log.warning("cannot unlock credential %s: %s", row["user_id"], exc)
+                log.warning("cannot unlock credential %s: %s", cred_id, exc)
                 continue
             dek = bytearray(
                 derive_dek(k_user, k_server, bytes(row["hkdf_salt"]), version)
@@ -677,12 +737,12 @@ class MetaStore:
                     dek=dek,
                     kek=kek,
                     sub=sub,
-                    cred_id=row["user_id"],
+                    cred_id=cred_id,
                     key_version=version,
                 )
             finally:
                 zeroize(dek)
-            entries[int(row["user_id"])] = (wrapped, version)
+            entries[cred_id] = (wrapped, version)
         self._unlock_store.put_session(
             sub, kek=kek, entries=entries, ttl_seconds=ttl_seconds
         )

@@ -102,6 +102,18 @@ class UnlockRequest(BaseModel):
     k_user: str = Field(
         ..., description="base64-encoded K_user derived client-side from the passphrase"
     )
+    user_ids: list[int] | None = Field(
+        None,
+        description="Credential ids to unlock; omit to unlock every credential owned",
+    )
+
+
+class LockRequest(BaseModel):
+    """Credentials to lock (drop from the MCP server's memory)."""
+
+    user_ids: list[int] | None = Field(
+        None, description="Credential ids to lock; omit to lock every credential owned"
+    )
 
 
 class UnlockResult(BaseModel):
@@ -111,6 +123,44 @@ class UnlockResult(BaseModel):
     message: str | None = None
     credentials: int | None = None
     expires_in: int | None = None
+
+
+class LockResult(BaseModel):
+    """Outcome of proxying a lock to the MCP server."""
+
+    ok: bool
+    message: str | None = None
+    locked: int | None = None
+
+
+class UnlockStatusOut(BaseModel):
+    """Which credentials are currently unlocked in the MCP server's memory."""
+
+    available: bool
+    unlocked: list[int] = Field(default_factory=list)
+    expires_in: int | None = None
+    message: str | None = None
+
+
+class KeyOut(BaseModel):
+    """One credential (key) and the connection profile it belongs to."""
+
+    user_id: int
+    pt_id: int
+    user_name: str
+    description: str | None = ""
+    db_name: str
+    db_type: str
+    endpoint: str
+    port: int
+    unlocked: bool = False
+
+
+class KeysOut(BaseModel):
+    """The caller's keys plus whether the MCP unlock state could be read."""
+
+    unlock_available: bool
+    keys: list[KeyOut] = Field(default_factory=list)
 
 
 class IdentityOut(BaseModel):

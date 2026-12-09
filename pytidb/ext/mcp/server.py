@@ -320,46 +320,63 @@ via the `<db_name>.<table_name>` syntax.
 )
 
 
-# Unlock (RAM-only)
+# Unlock / lock (RAM-only)
 #
 # The MCP server runs as a separate process from the admin API and has no
 # passphrase of its own, so a user delivers ``K_user`` here once: the server
-# derives each of their credentials' DEKs, re-wraps every DEK under a fresh
+# derives each selected credential's DEK, re-wraps every DEK under a fresh
 # random key generated for that unlock (never K_server), and keeps the result
 # only in this process's memory -- see ``pytidb.ext.mcp.store.UnlockStore``.
+# A user can then drop those DEKs again via ``/lock``.
 #
-# The route is registered with ``custom_route``, which bypasses the SDK's
-# bearer-auth middleware by design, so it verifies the caller itself and derives
-# the owner (``sub``) from the verified token: a caller can only ever unlock the
-# credentials they own.
+# These routes are registered with ``custom_route``, which bypasses the SDK's
+# bearer-auth middleware by design, so each verifies the caller itself and
+# derives the owner (``sub``) from the verified token: a caller can only ever
+# unlock or lock the credentials they own.
+
+
+def _unauthorized() -> JSONResponse:
+    return JSONResponse(
+        {"error": "authentication required"},
+        status_code=401,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _invalid_user_ids(raw: object) -> bool:
+    """Return ``True`` when ``raw`` is present but is not a list of ints."""
+    if raw is None:
+        return False
+    return not isinstance(raw, list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) for item in raw
+    )
 
 
 @mcp.custom_route("/unlock", methods=["POST"])
 async def unlock_route(request: Request) -> Response:
     """Unlock the authenticated caller's credentials for the idle TTL.
 
-    Body: ``{"k_user": "<base64 of 32 bytes>"}``.  The owner is taken from the
+    Body: ``{"k_user": "<base64 of 32 bytes>", "user_ids": [<int>, ...]?}``.
+    ``user_ids`` selects which credentials to unlock; when omitted every
+    credential the caller owns is unlocked.  The owner is taken from the
     verified bearer token -- never from the body -- so no request can unlock
     another user's credentials.  ``K_user`` is used only to derive the DEKs and
     is never stored.
     """
     sub = mcp_auth.current_subject()
     if not sub:
-        return JSONResponse(
-            {"error": "authentication required"},
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        return _unauthorized()
 
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "invalid JSON body"}, status_code=400)
-    raw = body.get("k_user") if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+
+    raw = body.get("k_user")
     if not isinstance(raw, str):
-        return JSONResponse(
-            {"error": "k_user must be a base64 string"}, status_code=400
-        )
+        return JSONResponse({"error": "k_user must be a base64 string"}, status_code=400)
     try:
         k_user = base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError):
@@ -369,10 +386,16 @@ async def unlock_route(request: Request) -> Response:
             {"error": f"k_user must decode to {KEY_LEN} bytes"}, status_code=400
         )
 
+    user_ids = body.get("user_ids")
+    if _invalid_user_ids(user_ids):
+        return JSONResponse(
+            {"error": "user_ids must be a list of integers"}, status_code=400
+        )
+
     meta_client = connect_meta_client()
     try:
         meta = MetaStore(meta_client)
-        count = meta.unlock(sub, k_user)
+        count = meta.unlock(sub, k_user, cred_ids=user_ids)
     except Exception as e:  # noqa: BLE001 - never leak internals to the caller
         log.error("unlock failed for %s: %s", sub, e)
         return JSONResponse({"error": "unlock failed"}, status_code=500)
@@ -386,6 +409,55 @@ async def unlock_route(request: Request) -> Response:
             "expires_in": int(get_unlock_store().ttl_seconds),
         }
     )
+
+
+@mcp.custom_route("/unlock-status", methods=["GET"])
+async def unlock_status_route(request: Request) -> Response:
+    """Report which of the caller's credentials are currently unlocked in RAM."""
+    sub = mcp_auth.current_subject()
+    if not sub:
+        return _unauthorized()
+    store = get_unlock_store()
+    store.evict_expired()
+    return JSONResponse(
+        {
+            "ok": True,
+            "unlocked": store.list_unlocked(sub),
+            "expires_in": int(store.ttl_seconds),
+        }
+    )
+
+
+@mcp.custom_route("/lock", methods=["POST"])
+async def lock_route(request: Request) -> Response:
+    """Lock (drop from memory) the caller's credentials.
+
+    Body: ``{"user_ids": [<int>, ...]?}``.  When ``user_ids`` is omitted every
+    credential the caller owns is locked; otherwise only those credentials are
+    dropped.  The owner is taken from the verified bearer token.
+    """
+    sub = mcp_auth.current_subject()
+    if not sub:
+        return _unauthorized()
+
+    raw: object = None
+    if await request.body():
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        raw = body.get("user_ids") if isinstance(body, dict) else None
+        if _invalid_user_ids(raw):
+            return JSONResponse(
+                {"error": "user_ids must be a list of integers"}, status_code=400
+            )
+
+    store = get_unlock_store()
+    if raw is None:
+        locked = store.lock(sub)
+    else:
+        locked = sum(store.lock(sub, int(user_id)) for user_id in raw)
+    return JSONResponse({"ok": True, "locked": locked})
 
 
 # The unlock store is process-wide (the route runs outside any MCP session), so
