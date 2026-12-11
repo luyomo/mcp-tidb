@@ -34,15 +34,16 @@ USE yomo_mcp_meta;
 -- One row per saved connection, owned by an OIDC `sub`.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS connections (
-    id          BIGINT       NOT NULL AUTO_INCREMENT COMMENT 'Connection profile id',
-    sub         VARCHAR(255) NOT NULL                COMMENT 'OIDC sub claim of the owner (stable user id)',
-    db_name     VARCHAR(255) NOT NULL                COMMENT 'Target database name',
-    db_type     VARCHAR(64)  NOT NULL                COMMENT 'Target database type, e.g. tidb / mysql',
-    description VARCHAR(512)     NULL                COMMENT 'Human readable description',
-    endpoint    VARCHAR(255) NOT NULL                COMMENT 'Hostname or IP of the target database',
-    port        INT          NOT NULL                COMMENT 'TCP port of the target database',
-    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    id           BIGINT       NOT NULL AUTO_INCREMENT COMMENT 'Connection profile id',
+    sub          VARCHAR(255) NOT NULL                COMMENT 'OIDC sub claim of the owner (stable user id)',
+    cluster_name VARCHAR(255)     NULL                COMMENT 'Logical cluster name (human readable), for the admin UI',
+    db_name      VARCHAR(255) NOT NULL                COMMENT 'Target database name',
+    db_type      VARCHAR(64)  NOT NULL                COMMENT 'Target database type, e.g. tidb / mysql',
+    description  VARCHAR(512)     NULL                COMMENT 'Human readable description',
+    endpoint     VARCHAR(255) NOT NULL                COMMENT 'Hostname or IP of the target database',
+    port         INT          NOT NULL                COMMENT 'TCP port of the target database',
+    created_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     KEY idx_connections_sub (sub),
     UNIQUE KEY uk_connections_owner_target (sub, endpoint, port, db_name)
@@ -90,3 +91,16 @@ CREATE TABLE IF NOT EXISTS user_keys (
     created_at   TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (sub)
 ) COMMENT 'Per-user Argon2id salt and passphrase check blob';
+
+-- ------------------------------------------------------------
+-- Upgrade note (existing installs)
+-- `CREATE TABLE IF NOT EXISTS` never alters an existing table, so a database
+-- created before `cluster_name` existed needs it added once by hand:
+--
+--   ALTER TABLE connections
+--       ADD COLUMN IF NOT EXISTS cluster_name VARCHAR(255) NULL
+--       COMMENT 'Logical cluster name (human readable), for the admin UI';
+--
+-- (drop `IF NOT EXISTS` for MySQL 8, which does not support it here.)
+-- ------------------------------------------------------------
+

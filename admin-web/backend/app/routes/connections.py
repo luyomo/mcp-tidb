@@ -385,6 +385,7 @@ def create_connection(
         endpoint=payload.endpoint,
         port=payload.port,
         description=payload.description or "",
+        cluster_name=payload.cluster_name or "",
         user_name=payload.user_name,
         password=payload.password,
         user_description=payload.user_description,
@@ -416,6 +417,7 @@ def update_connection(
         endpoint=payload.endpoint,
         port=payload.port,
         description=payload.description or "",
+        cluster_name=payload.cluster_name or "",
     )
 
 

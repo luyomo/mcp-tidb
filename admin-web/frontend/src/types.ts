@@ -1,6 +1,8 @@
 export interface Connection {
   id: number
   sub: string
+  /** Optional human-readable cluster name; falls back to `#id` in the UI. */
+  cluster_name: string | null
   db_name: string
   db_type: string
   endpoint: string
@@ -16,6 +18,8 @@ export interface ConnectionUser {
 }
 
 export interface ConnectionPayload {
+  /** Optional human-readable cluster name. */
+  cluster_name: string
   db_name: string
   db_type: string
   endpoint: string
@@ -86,6 +90,8 @@ export interface KeyInfo {
   pt_id: number
   user_name: string
   description: string | null
+  /** Optional human-readable cluster name; falls back to `#pt_id` in the UI. */
+  cluster_name: string | null
   db_name: string
   db_type: string
   endpoint: string
@@ -114,13 +120,13 @@ export interface PassphraseResetResult {
   cleared: number
 }
 
-/** One turn from the read-only chat assistant (Deep Chat's `{role, text}`). */
+/** One turn from the read-only chat assistant: `{role, text}`. */
 export interface ChatMessage {
   role: string
   text: string
 }
 
-/** The assistant's reply (Deep Chat's `{text}` response format). */
+/** The assistant's reply: `{text}`. */
 export interface ChatResponse {
   text: string
 }

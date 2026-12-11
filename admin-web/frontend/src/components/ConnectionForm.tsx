@@ -4,6 +4,7 @@ import { Database, Eye, EyeOff, Key, Save, Trash } from './icons'
 import { SecretInput } from './SecretInput'
 
 export interface ConnectionFormState {
+  cluster_name: string
   db_name: string
   db_type: string
   endpoint: string
@@ -17,6 +18,7 @@ export interface ConnectionFormState {
 }
 
 export const emptyForm: ConnectionFormState = {
+  cluster_name: '',
   db_name: '',
   db_type: 'tidb',
   endpoint: '',
@@ -31,6 +33,7 @@ export const emptyForm: ConnectionFormState = {
 
 export function connectionToForm(connection: Connection): ConnectionFormState {
   return {
+    cluster_name: connection.cluster_name ?? '',
     db_name: connection.db_name,
     db_type: connection.db_type,
     endpoint: connection.endpoint,
@@ -127,7 +130,7 @@ export function ConnectionForm({
       <div className="card-head">
         <div className="meta">
           <Database width={17} height={17} style={{ color: 'var(--primary)' }} />
-          <h3>{mode === 'create' ? 'New connection' : 'Edit connection'}</h3>
+          <h3>{mode === 'create' ? 'New cluster' : 'Edit cluster'}</h3>
         </div>
         {mode === 'edit' && onDelete && (
           <button
@@ -136,12 +139,21 @@ export function ConnectionForm({
             onClick={onDelete}
             disabled={busy}
           >
-            <Trash width={14} height={14} /> Delete connection
+            <Trash width={14} height={14} /> Delete cluster
           </button>
         )}
       </div>
 
       <div className="form-grid">
+        <label className="field">
+          <span>Cluster name</span>
+          <input
+            value={value.cluster_name}
+            onChange={(e) => set('cluster_name', e.target.value)}
+            placeholder="e.g. prod-tidb-01 (optional)"
+          />
+        </label>
+
         <label className="field">
           <span>Database name</span>
           <input

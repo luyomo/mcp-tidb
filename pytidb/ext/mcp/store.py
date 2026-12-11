@@ -296,19 +296,22 @@ class MetaStore:
         """List connection profiles, optionally filtered to one owner (``sub``)."""
         if sub:
             return self._client.query(
-                "SELECT id, sub, db_name, db_type, description, endpoint, port "
+                "SELECT id, sub, cluster_name, db_name, db_type, description, "
+                "endpoint, port "
                 "FROM connections WHERE sub = :sub ORDER BY id",
                 {"sub": sub},
             ).to_list()
         return self._client.query(
-            "SELECT id, sub, db_name, db_type, description, endpoint, port "
+            "SELECT id, sub, cluster_name, db_name, db_type, description, "
+            "endpoint, port "
             "FROM connections ORDER BY id"
         ).to_list()
 
     def get_connection(self, db_id: int) -> Optional[dict]:
         """Return a single connection profile by id, or ``None``."""
         rows = self._client.query(
-            "SELECT id, sub, db_name, db_type, description, endpoint, port "
+            "SELECT id, sub, cluster_name, db_name, db_type, description, "
+            "endpoint, port "
             "FROM connections WHERE id = :id",
             {"id": db_id},
         ).to_list()
@@ -448,15 +451,18 @@ class MetaStore:
         endpoint: str,
         port: int,
         description: str = "",
+        cluster_name: str = "",
     ) -> int:
         """Insert a connection profile and return its new id."""
         with self._client.session():
             self._client.execute(
                 "INSERT INTO connections "
-                "(sub, db_name, db_type, description, endpoint, port) "
-                "VALUES (:sub, :db_name, :db_type, :description, :endpoint, :port)",
+                "(sub, cluster_name, db_name, db_type, description, endpoint, port) "
+                "VALUES (:sub, :cluster_name, :db_name, :db_type, :description, "
+                ":endpoint, :port)",
                 {
                     "sub": sub,
+                    "cluster_name": cluster_name or None,
                     "db_name": db_name,
                     "db_type": db_type,
                     "description": description,
@@ -701,15 +707,18 @@ class MetaStore:
         endpoint: str,
         port: int,
         description: str = "",
+        cluster_name: str = "",
     ) -> None:
         """Update an existing connection profile in place."""
         with self._client.session():
             self._client.execute(
-                "UPDATE connections SET db_name = :db_name, db_type = :db_type, "
+                "UPDATE connections SET cluster_name = :cluster_name, "
+                "db_name = :db_name, db_type = :db_type, "
                 "endpoint = :endpoint, port = :port, description = :description "
                 "WHERE id = :id",
                 {
                     "id": db_id,
+                    "cluster_name": cluster_name or None,
                     "db_name": db_name,
                     "db_type": db_type,
                     "endpoint": endpoint,
@@ -803,7 +812,7 @@ class MetaStore:
             where += " AND u.ciphertext IS NOT NULL"
         return self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, u.description, "
-            "       c.db_name, c.db_type, c.endpoint, c.port, "
+            "       c.cluster_name, c.db_name, c.db_type, c.endpoint, c.port, "
             "       u.ciphertext IS NOT NULL AS has_secret "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
             f"WHERE {where} "

@@ -165,6 +165,7 @@ class AdminService:
         password: str,
         user_description: str,
         k_user: bytes,
+        cluster_name: str = "",
     ) -> dict[str, Any]:
         # Verify before persisting: never store unreachable credentials.
         self.test_connection(
@@ -181,6 +182,7 @@ class AdminService:
             endpoint=endpoint,
             port=port,
             description=description,
+            cluster_name=cluster_name,
         )
         self._meta.insert_connection_user_v2(
             pt_id=db_id,
@@ -201,6 +203,7 @@ class AdminService:
         endpoint: str,
         port: int,
         description: str,
+        cluster_name: str = "",
     ) -> dict[str, Any]:
         self._owned_connection(sub, db_id)
         self._meta.update_connection(
@@ -210,6 +213,7 @@ class AdminService:
             endpoint=endpoint,
             port=port,
             description=description,
+            cluster_name=cluster_name,
         )
         return self._owned_connection(sub, db_id)
 

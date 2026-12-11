@@ -6,6 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConnectionBase(BaseModel):
+    cluster_name: str | None = Field(
+        "", description="Logical cluster name (human readable), for the admin UI"
+    )
     db_name: str = Field(..., description="Target database name")
     db_type: str = Field("tidb", description="Target database type, e.g. tidb / mysql")
     endpoint: str = Field(..., description="Hostname or IP of the target database")
@@ -154,6 +157,7 @@ class KeyOut(BaseModel):
     pt_id: int
     user_name: str
     description: str | None = ""
+    cluster_name: str | None = ""
     db_name: str
     db_type: str
     endpoint: str
@@ -204,9 +208,10 @@ class IdentityOut(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    """One message from the Deep Chat widget (``{role, text}``).
+    """One message from the chat client (``{role, text}``).
 
-    Extra fields (e.g. ``html``) are ignored; the assistant role is ``ai``.
+    Extra fields (e.g. ``html``) are ignored; the assistant role is
+    ``assistant`` (``ai`` is accepted as an alias).
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -216,12 +221,12 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """The conversation so far, as sent by Deep Chat."""
+    """The conversation so far, as sent by the chat client."""
 
     messages: list[ChatMessage] = Field(default_factory=list)
 
 
 class ChatResponse(BaseModel):
-    """The assistant's reply, in Deep Chat's ``{text}`` response format."""
+    """The assistant's reply, in the client's ``{text}`` response format."""
 
     text: str

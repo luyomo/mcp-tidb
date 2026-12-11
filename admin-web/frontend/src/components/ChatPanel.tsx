@@ -1,6 +1,17 @@
-import { useCallback, useEffect, useRef } from 'react'
-import type { DeepChat } from 'deep-chat'
+import { useEffect, useMemo, useRef } from 'react'
+import {
+  AuiIf,
+  AssistantRuntimeProvider,
+  ComposerPrimitive,
+  MessagePartPrimitive,
+  MessagePrimitive,
+  ThreadPrimitive,
+  useLocalRuntime,
+  type ChatModelAdapter,
+  type ThreadMessage,
+} from '@assistant-ui/react'
 import { api, ApiError } from '../api/client'
+import type { ChatMessage } from '../types'
 import { MessageCircle } from './icons'
 
 interface Props {
@@ -8,87 +19,121 @@ interface Props {
   onUnauthorized: () => void
 }
 
-/** The outgoing request body Deep Chat hands to `connect.handler`. */
-interface DeepChatBody {
-  messages?: { role: string; text: string }[]
+/** Join a message's text parts into the single string `/api/chat` expects. */
+function toWireMessages(messages: readonly ThreadMessage[]): ChatMessage[] {
+  return messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .map((m) => ({
+      role: m.role,
+      text: m.content.map((part) => (part.type === 'text' ? part.text : '')).join(''),
+    }))
+    .filter((m) => m.text.trim().length > 0)
 }
 
-/** The `signals` object Deep Chat passes to `connect.handler`. */
-interface DeepChatSignals {
-  onResponse: (response: { text?: string; error?: string }) => void
+/** A text part; renders from part context, ignoring the props `Parts` passes. */
+function ChatText() {
+  return (
+    <p className="chat-text">
+      <MessagePartPrimitive.Text smooth={false} />
+      <MessagePartPrimitive.InProgress>
+        <span className="chat-typing">●</span>
+      </MessagePartPrimitive.InProgress>
+    </p>
+  )
+}
+
+function UserMessage() {
+  return (
+    <MessagePrimitive.Root className="chat-msg chat-msg-user">
+      <MessagePrimitive.Parts components={{ Text: ChatText }} />
+    </MessagePrimitive.Root>
+  )
+}
+
+function AssistantMessage() {
+  return (
+    <MessagePrimitive.Root className="chat-msg chat-msg-assistant">
+      <MessagePrimitive.Parts components={{ Text: ChatText }} />
+      <MessagePrimitive.Error>
+        <p className="chat-error">Something went wrong. Please try again.</p>
+      </MessagePrimitive.Error>
+    </MessagePrimitive.Root>
+  )
 }
 
 /**
  * Read-only natural-language assistant, backed by `POST /api/chat`.
  *
- * The `<deep-chat>` web component is imported lazily (it is ~500 kB) and
- * created imperatively so its `connect.handler` can read the *current* access
- * token on every message without being re-created when the token silently
- * renews.
+ * Uses the assistant-ui primitives driven by a `useLocalRuntime` adapter. The
+ * adapter is created once and reads the *current* access token from a ref on
+ * every message, so a silent token renew does not reset the conversation.
  */
 export function ChatPanel({ token, onUnauthorized }: Props) {
-  const containerRef = useRef<HTMLDivElement | null>(null)
   const tokenRef = useRef(token)
   const unauthorizedRef = useRef(onUnauthorized)
 
-  tokenRef.current = token
-  unauthorizedRef.current = onUnauthorized
+  useEffect(() => {
+    tokenRef.current = token
+  }, [token])
 
-  const answer = useCallback(
-    async (body: DeepChatBody, signals: DeepChatSignals) => {
-      try {
-        const { text } = await api.chat(tokenRef.current, body.messages ?? [])
-        signals.onResponse({ text: text || 'No response.' })
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          unauthorizedRef.current()
-          signals.onResponse({
-            error: 'Your session expired. Please sign in again.',
-          })
-          return
+  useEffect(() => {
+    unauthorizedRef.current = onUnauthorized
+  }, [onUnauthorized])
+
+  const adapter = useMemo<ChatModelAdapter>(
+    () => ({
+      async run({ messages }) {
+        try {
+          const { text } = await api.chat(tokenRef.current, toWireMessages(messages))
+          return { content: [{ type: 'text', text: text || 'No response.' }] }
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            unauthorizedRef.current()
+            throw new Error('Your session expired. Please sign in again.')
+          }
+          throw err instanceof Error ? err : new Error(String(err))
         }
-        signals.onResponse({
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-    },
+      },
+    }),
     [],
   )
 
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-    let chat: DeepChat | undefined
-    let cancelled = false
-    void import('deep-chat').then(() => {
-      if (cancelled) return
-      chat = document.createElement('deep-chat')
-      // Sizing is handled in index.css (`.chat-host deep-chat`): the component
-      // needs a *concrete* height, since its `:host` is `display: table-cell`
-      // and a percentage height would collapse to the content height, which
-      // breaks the internal message scroller.
-      chat.introMessage = {
-        text: 'Ask about your connections, credentials, or unlock state.',
-      }
-      chat.connect = { handler: (body, signals) => void answer(body, signals) }
-      container.appendChild(chat)
-    })
-    return () => {
-      cancelled = true
-      chat?.remove()
-    }
-  }, [answer])
+  const runtime = useLocalRuntime(adapter)
 
   return (
-    <div className="card chat-panel">
-      <div className="card-head">
-        <div className="meta">
-          <MessageCircle width={17} height={17} style={{ color: 'var(--accent)' }} />
-          <h3>Ask</h3>
+    <AssistantRuntimeProvider runtime={runtime}>
+      <div className="card chat-panel">
+        <div className="card-head">
+          <div className="meta">
+            <MessageCircle width={17} height={17} style={{ color: 'var(--accent)' }} />
+            <h3>Ask</h3>
+          </div>
+          <span className="pill">Read-only</span>
         </div>
-        <span className="pill">Read-only</span>
+        <ThreadPrimitive.Root className="chat-root">
+          <ThreadPrimitive.Viewport className="chat-viewport">
+            <AuiIf condition={(s) => s.thread.isEmpty}>
+              <p className="chat-empty">
+                Ask about your connections, credentials, or unlock state.
+              </p>
+            </AuiIf>
+            <ThreadPrimitive.Messages>
+              {({ message }) =>
+                message.role === 'user' ? <UserMessage /> : <AssistantMessage />
+              }
+            </ThreadPrimitive.Messages>
+          </ThreadPrimitive.Viewport>
+          <ComposerPrimitive.Root className="chat-composer">
+            <ComposerPrimitive.Input
+              className="chat-input"
+              placeholder="Ask about your connections, credentials, or unlock state…"
+              rows={1}
+              autoFocus
+            />
+            <ComposerPrimitive.Send className="primary chat-send">Send</ComposerPrimitive.Send>
+          </ComposerPrimitive.Root>
+        </ThreadPrimitive.Root>
       </div>
-      <div className="chat-host" ref={containerRef} />
-    </div>
+    </AssistantRuntimeProvider>
   )
 }

@@ -10,7 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "deep-chat": "^2.5.1",
+    "@assistant-ui/react": "^0.15.40",
     "hash-wasm": "^4.13.0",
     "oidc-client-ts": "^3.5.0",
     "react": "^19.3.1",

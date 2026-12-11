@@ -236,7 +236,7 @@ export function UnlockApprovalPage({ onDone }: Props) {
               <tr>
                 <th className="checkbox-cell" />
                 <th>Key</th>
-                <th>Database connection</th>
+                <th>Cluster</th>
                 <th>Status</th>
               </tr>
             </thead>
@@ -259,11 +259,11 @@ export function UnlockApprovalPage({ onDone }: Props) {
                     <div className="conn-cell">
                       <span className="conn-cell-name">
                         <Database width={13} height={13} />
-                        {key.db_name}
+                        {key.cluster_name || `#${key.pt_id}`}
                         <span className="badge type">{key.db_type}</span>
                       </span>
                       <span className="conn-cell-endpoint mono">
-                        {key.endpoint}:{key.port}
+                        {key.db_name} · {key.endpoint}:{key.port}
                       </span>
                     </div>
                   </td>

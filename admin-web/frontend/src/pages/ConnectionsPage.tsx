@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { api } from '../api/client'
 import { useApiErrorHandler, useMfaVerified } from '../auth/mfa'
@@ -11,7 +11,6 @@ import {
 import { UserPanel } from '../components/UserPanel'
 import { UnlockPanel } from '../components/UnlockPanel'
 import { PassphrasePanel } from '../components/PassphrasePanel'
-import { ChatPanel } from '../components/ChatPanel'
 import { SecretInput } from '../components/SecretInput'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
@@ -29,6 +28,11 @@ import {
   X,
   Zap,
 } from '../components/icons'
+
+// The assistant-ui runtime is large; keep it out of the initial bundle.
+const ChatPanel = lazy(() =>
+  import('../components/ChatPanel').then((m) => ({ default: m.ChatPanel })),
+)
 
 type Mode = 'idle' | 'create' | 'edit'
 
@@ -183,6 +187,7 @@ export function ConnectionsPage() {
           return
         }
         const created = await api.createConnection(token, {
+          cluster_name: form.cluster_name,
           db_name: form.db_name,
           db_type: form.db_type,
           endpoint: form.endpoint,
@@ -199,6 +204,7 @@ export function ConnectionsPage() {
         setForm(connectionToForm(created))
       } else if (mode === 'edit' && selected) {
         const updated = await api.updateConnection(token, selected.id, {
+          cluster_name: form.cluster_name,
           db_name: form.db_name,
           db_type: form.db_type,
           endpoint: form.endpoint,
@@ -219,7 +225,7 @@ export function ConnectionsPage() {
   const remove = async (connection: Connection) => {
     if (
       !window.confirm(
-        `Delete connection "${connection.db_name}" and its credentials?`,
+        `Delete cluster "${connection.cluster_name || connection.db_name}" and its credentials?`,
       )
     ) {
       return
@@ -256,6 +262,7 @@ export function ConnectionsPage() {
     const q = filter.trim().toLowerCase()
     if (!q) return true
     return (
+      (c.cluster_name ?? '').toLowerCase().includes(q) ||
       c.db_name.toLowerCase().includes(q) ||
       c.endpoint.toLowerCase().includes(q) ||
       (c.description ?? '').toLowerCase().includes(q)
@@ -321,7 +328,9 @@ export function ConnectionsPage() {
       )}
 
       {chatOpen && (
-        <ChatPanel token={token} onUnauthorized={onUnauthorized} />
+        <Suspense fallback={<div className="card chat-panel" />}>
+          <ChatPanel token={token} onUnauthorized={onUnauthorized} />
+        </Suspense>
       )}
 
       {passphraseOpen && (
@@ -357,7 +366,7 @@ export function ConnectionsPage() {
           <div className="card">
             <div className="card-head">
               <div className="meta">
-                <h3>Connections</h3>
+                <h3>Clusters</h3>
                 <span className="badge count">{connections.length}</span>
               </div>
               <div className="actions">
@@ -365,7 +374,7 @@ export function ConnectionsPage() {
                   <Refresh width={14} height={14} /> Refresh
                 </button>
                 <button className="primary" onClick={startCreate}>
-                  <Plus width={14} height={14} /> New connection
+                  <Plus width={14} height={14} /> New cluster
                 </button>
               </div>
             </div>
@@ -375,7 +384,7 @@ export function ConnectionsPage() {
                 <Search width={15} height={15} />
               </span>
               <input
-                placeholder="Filter by database, host, or description…"
+                placeholder="Filter by cluster, database, host, or description…"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
               />
@@ -386,7 +395,7 @@ export function ConnectionsPage() {
             ) : (
               <div className="conn-list">
                 <div className="conn-head">
-                  <span>ID · Target endpoint</span>
+                  <span>Cluster · Target endpoint</span>
                   <span>Quick actions</span>
                 </div>
                 {filtered.map((connection) => (
@@ -401,7 +410,7 @@ export function ConnectionsPage() {
                     <div className="conn-row">
                       <span className="badge">#{connection.id}</span>
                       <span className="conn-name grow">
-                        {connection.db_name}
+                        {connection.cluster_name || connection.db_name}
                       </span>
                       <span className="badge type">{connection.db_type}</span>
                       <div className="actions">
@@ -429,6 +438,7 @@ export function ConnectionsPage() {
                     </div>
                     <div className="conn-endpoint">
                       <span className="endpoint-text">
+                        {connection.cluster_name ? `${connection.db_name} · ` : ''}
                         {connection.endpoint}:{connection.port}
                       </span>
                       <button
@@ -501,8 +511,8 @@ export function ConnectionsPage() {
                 {filtered.length === 0 && (
                   <div className="empty">
                     {connections.length === 0
-                      ? 'No connections yet.'
-                      : 'No connections match your filter.'}
+                      ? 'No clusters yet.'
+                      : 'No clusters match your filter.'}
                   </div>
                 )}
               </div>
@@ -534,7 +544,7 @@ export function ConnectionsPage() {
             </>
           ) : (
             <div className="card muted">
-              Select a connection, or create a new one.
+              Select a cluster, or create a new one.
             </div>
           )}
         </section>

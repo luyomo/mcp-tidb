@@ -145,7 +145,7 @@ class ChatError(Exception):
 
 
 def _to_openai_messages(messages: list[ChatMessage]) -> list[dict[str, str]]:
-    """Map Deep Chat messages (``user`` / ``ai``) to OpenAI ``chat`` roles."""
+    """Map chat messages (``user`` / ``assistant``, or ``ai``) to OpenAI ``chat`` roles."""
     converted: list[dict[str, str]] = []
     for message in messages:
         role = (message.role or "user").lower()
