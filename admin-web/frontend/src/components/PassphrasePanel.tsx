@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api/client'
-import { useMfaVerified } from '../auth/mfa'
+import { useApiErrorHandler, useMfaVerified } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
 import { SecretInput } from './SecretInput'
@@ -66,16 +66,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
     Record<number, { ok: boolean; message: string }>
   >({})
 
-  const handleError = useCallback(
-    (err: unknown) => {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
-        return
-      }
-      setError(err instanceof Error ? err.message : String(err))
-    },
-    [onUnauthorized],
-  )
+  const handleError = useApiErrorHandler(onUnauthorized, setError)
 
   const load = useCallback(async () => {
     setLoading(true)

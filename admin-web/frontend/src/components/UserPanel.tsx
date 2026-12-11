@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, ApiError } from '../api/client'
-import { useMfaVerified } from '../auth/mfa'
+import { api } from '../api/client'
+import { useApiErrorHandler, useMfaVerified } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { ConnectionUser } from '../types'
 import { SecretInput } from './SecretInput'
@@ -44,16 +44,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
   const [showAddPw, setShowAddPw] = useState(false)
   const [showAddPass, setShowAddPass] = useState(false)
 
-  const handleError = useCallback(
-    (err: unknown) => {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
-        return
-      }
-      setError(err instanceof Error ? err.message : String(err))
-    },
-    [onUnauthorized],
-  )
+  const handleError = useApiErrorHandler(onUnauthorized, setError)
 
   const load = useCallback(async () => {
     setLoading(true)

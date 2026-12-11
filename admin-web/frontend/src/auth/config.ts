@@ -10,6 +10,30 @@ const origin = window.location.origin
  */
 const MCP_SCOPE = import.meta.env.VITE_OIDC_MCP_SCOPE ?? 'tidb-mcp:read'
 
+/** sessionStorage key holding the URL to return to after the login redirect. */
+const RETURN_TO_KEY = 'mcp-admin:return-to'
+
+/**
+ * Remember the current URL so a deep link survives the redirect to Keycloak and
+ * back. The MCP server hands out unlock approval links of the form
+ * `/?unlock=1&user_ids=...`; without this the query would be dropped after login.
+ */
+export function rememberReturnTo(): void {
+  const { pathname, search, hash } = window.location
+  if (search || hash) {
+    window.sessionStorage.setItem(RETURN_TO_KEY, `${pathname}${search}${hash}`)
+  }
+}
+
+/** Read and clear the URL saved by {@link rememberReturnTo}, if any. */
+function consumeReturnTo(): string | null {
+  const saved = window.sessionStorage.getItem(RETURN_TO_KEY)
+  if (saved !== null) {
+    window.sessionStorage.removeItem(RETURN_TO_KEY)
+  }
+  return saved
+}
+
 /**
  * OIDC / OAuth2 (Authorization Code + PKCE) configuration for the Keycloak
  * realm `mcp` at auth.tidbkit.com. Overridable through Vite env vars so the
@@ -27,7 +51,12 @@ export const oidcConfig: AuthProviderProps = {
   automaticSilentRenew: true,
   userStore: new WebStorageStateStore({ store: window.localStorage }),
   onSigninCallback: () => {
-    // Remove the ?code=...&state=... left in the URL after the redirect.
-    window.history.replaceState({}, document.title, window.location.pathname)
+    // Drop the ?code=...&state=... left by the redirect, but restore any deep
+    // link captured before login so approval links still open the right view.
+    window.history.replaceState(
+      {},
+      document.title,
+      consumeReturnTo() ?? window.location.pathname,
+    )
   },
 }

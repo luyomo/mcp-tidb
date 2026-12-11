@@ -38,6 +38,7 @@ Configuration is read from the environment (``.env`` is loaded by ``server.py``)
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import logging
 import threading
@@ -301,8 +302,7 @@ def require_permissions(*permissions: str) -> Callable:
     def decorator(fn: Callable) -> Callable:
         tool_name = fn.__name__
 
-        @functools.wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
+        def _check() -> None:
             required = _tool_permission_overrides.get(tool_name, permissions)
             if _enforcement_enabled and required:
                 if not _granted_permissions().intersection(required):
@@ -310,6 +310,23 @@ def require_permissions(*permissions: str) -> Callable:
                         f"Permission denied for tool '{tool_name}': "
                         f"requires one of {', '.join(required)}."
                     )
+
+        # Preserve async tools.  The SDK decides whether to await a tool by
+        # inspecting the registered callable, so a plain ``def`` wrapper around an
+        # ``async def`` would be treated as synchronous and its coroutine never
+        # awaited.  Mirror the wrapped function's async-ness instead.
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                _check()
+                return await fn(*args, **kwargs)
+
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            _check()
             return fn(*args, **kwargs)
 
         return wrapper

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, ApiError } from '../api/client'
+import { api } from '../api/client'
+import { useApiErrorHandler } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
 import { SecretInput } from './SecretInput'
@@ -56,16 +57,7 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
   const [showPass, setShowPass] = useState(false)
   const [ttl, setTtl] = useState<TtlValue>('forever')
 
-  const handleError = useCallback(
-    (err: unknown) => {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
-        return
-      }
-      setError(err instanceof Error ? err.message : String(err))
-    },
-    [onUnauthorized],
-  )
+  const handleError = useApiErrorHandler(onUnauthorized, setError)
 
   const load = useCallback(async () => {
     setLoading(true)

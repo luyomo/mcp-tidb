@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { api, ApiError } from '../api/client'
-import { useMfaVerified } from '../auth/mfa'
+import { api } from '../api/client'
+import { useApiErrorHandler, useMfaVerified } from '../auth/mfa'
 import {
   ConnectionForm,
   connectionToForm,
@@ -66,16 +66,7 @@ export function ConnectionsPage() {
     void signinRedirect()
   }, [signinRedirect])
 
-  const handleError = useCallback(
-    (err: unknown) => {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
-        return
-      }
-      setError(err instanceof Error ? err.message : String(err))
-    },
-    [onUnauthorized],
-  )
+  const handleError = useApiErrorHandler(onUnauthorized, setError)
 
   const load = useCallback(async () => {
     if (!token) return

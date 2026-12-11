@@ -55,4 +55,8 @@ services:
       # Keep write/admin as per-user ROLES, not client scopes, for real per-user
       # authorization.
       YOMO_MCP_TOOL_PERMISSIONS: ${YOMO_MCP_TOOL_PERMISSIONS:-db_execute=tidb-mcp:write|tidb-mcp:admin;db_create_user=tidb-mcp:admin;db_remove_user=tidb-mcp:admin}
+      # Public base URL of the admin SPA. When set, tools that hit a locked
+      # credential (and the `unlock_connection` tool) hand the user a link to
+      # approve it via Keycloak sign-in + master passphrase. Leave empty to disable.
+      YOMO_MCP_ADMIN_WEB_URL: ${YOMO_MCP_ADMIN_WEB_URL:-}
     restart: unless-stopped

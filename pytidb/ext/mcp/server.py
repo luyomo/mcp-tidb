@@ -5,7 +5,11 @@ import logging
 import os
 import re
 import threading
+import time
+import uuid
+from urllib.parse import urlencode
 
+import anyio
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
@@ -22,6 +26,7 @@ from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN
 from pytidb.ext.mcp import auth as mcp_auth
 from pytidb.ext.mcp.crypto import KEY_LEN
 from pytidb.ext.mcp.store import (
+    CredentialLockedError,
     MetaStore,
     connect_meta_client,
     get_unlock_store,
@@ -39,6 +44,18 @@ load_dotenv()
 
 # Constants
 TIDB_SERVERLESS_USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$")
+
+# Public base URL of the admin-web SPA.  When set, tools that hit a locked
+# credential hand the user a link to approve it (Keycloak sign-in + master
+# passphrase) without leaving the MCP client.  Leave unset to disable the links.
+ADMIN_WEB_URL = os.getenv("YOMO_MCP_ADMIN_WEB_URL", "").rstrip("/")
+
+#: How long `unlock_connection` waits for a client to acknowledge a URL
+#: elicitation before falling back to returning the link in the tool result.
+ELICITATION_GRACE_SECONDS = 5.0
+
+#: How often `unlock_connection` re-checks the unlock store while waiting.
+UNLOCK_POLL_INTERVAL_SECONDS = 2.0
 
 
 # TiDB Connector
@@ -313,6 +330,10 @@ Workflow:
   switch_database / db_create_user / db_remove_user) accepts an optional `user_id`; when it is
   omitted the session-selected connection is used. The operation opens a connection using that
   user's profile and credentials.
+- A credential can be **locked**: the server keeps the decrypted key only in memory for a
+  limited time, so an operation may fail with a "locked" error. When that happens, call
+  `unlock_connection` to get an `approval_url`, ask the user to open that link and approve
+  (Keycloak sign-in + master passphrase), then retry the operation.
 
 Notice:
 - use TiDB instead of MySQL syntax for sql statements
@@ -515,6 +536,52 @@ async def lock_route(request: Request) -> Response:
 atexit.register(get_unlock_store().clear)
 
 
+# Unlock approval links
+#
+# An operation against a locked credential cannot proceed until its owner
+# unlocks it -- which needs the owner's Keycloak login and master passphrase,
+# i.e. a browser.  `unlock_connection` (below) therefore hands the caller a link
+# to the admin-web SPA, which reuses its existing sign-in + passphrase flow to
+# POST /unlock.  Completion is then detected by polling the in-memory unlock
+# store, so no callback route is required.
+
+
+def _build_unlock_url(
+    cred_ids: Optional[list[int]] = None, ttl_seconds: Optional[int] = None
+) -> Optional[str]:
+    """Return the admin-web approval link for unlocking ``cred_ids``.
+
+    Returns ``None`` when no SPA URL is configured (``YOMO_MCP_ADMIN_WEB_URL``),
+    so callers can fall back to a generic instruction.  The link carries only
+    non-secret routing hints (which credentials and the desired TTL); the
+    passphrase is still typed in the browser and never travels in the URL.
+    """
+    if not ADMIN_WEB_URL:
+        return None
+    params: dict[str, str] = {"unlock": "1"}
+    if cred_ids:
+        params["user_ids"] = ",".join(str(int(c)) for c in cred_ids)
+    if ttl_seconds:
+        params["ttl"] = str(int(ttl_seconds))
+    return f"{ADMIN_WEB_URL}/?{urlencode(params)}"
+
+
+def _locked_tool_error(user_id: Optional[int] = None) -> ToolError:
+    """A :class:`ToolError` telling the user how to unlock a locked credential."""
+    url = _build_unlock_url([int(user_id)] if user_id is not None else None)
+    what = f"Credential {user_id}" if user_id is not None else "The credential"
+    if url:
+        return ToolError(
+            f"{what} is locked. Open {url} to approve it (sign in to Keycloak and "
+            "enter your master passphrase), then retry. You can also call the "
+            "`unlock_connection` tool to get the link and wait for approval."
+        )
+    return ToolError(
+        f"{what} is locked. Call the `unlock_connection` tool to obtain an "
+        "approval link, or unlock directly via the server's /unlock endpoint."
+    )
+
+
 # Tools
 
 #: Key under which `use_connection` stores the session-selected database user id in
@@ -552,6 +619,20 @@ def _resolve_user_id(ctx: Context, user_id: Optional[int]) -> int:
     return user_id
 
 
+def _get_connector(ctx: Context, user_id: int) -> TiDBConnector:
+    """Resolve and open the connector for ``user_id``.
+
+    Maps a locked credential (:class:`CredentialLockedError`) to a helpful
+    :class:`ToolError` that carries an approval link, instead of leaking the raw
+    "is locked" message to the model.
+    """
+    registry: ConnectionRegistry = ctx.request_context.lifespan_context.registry
+    try:
+        return registry.get(user_id)
+    except CredentialLockedError:
+        raise _locked_tool_error(user_id)
+
+
 @mcp.tool(
     description="""
     Select the database connection to use for the rest of this session (read-only).
@@ -584,6 +665,8 @@ def use_connection(
         raise ToolError("Provide `user_id` or `db_id` to select a connection.")
     try:
         target = meta.resolve(user_id)
+    except CredentialLockedError:
+        raise _locked_tool_error(user_id)
     except Exception as e:
         raise ToolError(f"Could not resolve database user {user_id}: {e}")
     _session_state(ctx)[SESSION_USER_ID_KEY] = user_id
@@ -593,6 +676,107 @@ def use_connection(
         "db_type": target.db_type,
         "endpoint": target.endpoint,
         "port": target.port,
+    }
+
+
+@mcp.tool(
+    description="""
+    Get an approval link to unlock the database credential(s) so the other tools
+    can use them (read-only).
+
+    The server never stores your database passwords: it keeps only a
+    passphrase-derived key, in memory, for a limited time. When that key has
+    expired (or after a server restart) every operation against the credential
+    fails until it is unlocked again -- which needs a browser (Keycloak sign-in
+    plus your master passphrase).
+
+    Call this tool when an operation reports that a credential is locked. It
+    returns an `approval_url`: open that link in a browser, sign in to Keycloak,
+    enter your master passphrase, and approve. This tool then waits up to
+    `wait_seconds` for the approval before reporting the outcome.
+
+    - `user_id` (optional) selects one credential to unlock; when omitted every
+      credential you own is unlocked.
+    - `ttl_seconds` (optional) is the auto-lock window for the resulting unlock
+      (omit or 0 for no expiry); it is also suggested to the approval page.
+    - `wait_seconds` (optional) is how long to wait for the approval.
+    """
+)
+@mcp_auth.require_permissions(mcp_auth.READ)
+async def unlock_connection(
+    ctx: Context,
+    user_id: Optional[int] = None,
+    ttl_seconds: Optional[int] = None,
+    wait_seconds: int = 120,
+) -> dict:
+    sub = mcp_auth.current_subject()
+    if not sub:
+        raise ToolError("No authenticated subject; cannot unlock credentials.")
+
+    meta: MetaStore = ctx.request_context.lifespan_context.meta
+    if user_id is not None:
+        targets = [int(user_id)]
+    else:
+        targets = [int(row["user_id"]) for row in meta.list_keys(sub)]
+    if not targets:
+        return {"status": "unlocked", "unlocked": [], "message": "No credentials."}
+
+    store = get_unlock_store()
+    store.evict_expired()
+    wanted = set(targets)
+
+    def _unlocked() -> list[int]:
+        return store.list_unlocked(sub)
+
+    if wanted.issubset(set(_unlocked())):
+        return {
+            "status": "unlocked",
+            "unlocked": _unlocked(),
+            "expires_in": store.remaining_seconds(sub),
+        }
+
+    approval_url = _build_unlock_url(targets, ttl_seconds)
+    if not approval_url:
+        raise ToolError(
+            "Credential(s) are locked and no admin web URL is configured; set "
+            "YOMO_MCP_ADMIN_WEB_URL so this tool can provide an approval link, or "
+            "unlock directly via the server's /unlock endpoint."
+        )
+
+    message = (
+        "Your database credentials are locked. Open the approval link, sign in to "
+        "Keycloak, and enter your master passphrase to unlock them."
+    )
+
+    # Best-effort: hand the link to clients that support URL elicitation. It is
+    # never awaited to completion -- the browser approval is instead detected by
+    # polling the unlock store below, so a client that ignores the elicitation
+    # still gets the link in the tool result.
+    try:
+        with anyio.move_on_after(ELICITATION_GRACE_SECONDS):
+            await ctx.elicit_url(message, approval_url, uuid.uuid4().hex)
+    except Exception as exc:  # noqa: BLE001 - elicitation is optional
+        log.info("url elicitation unavailable: %s", exc)
+
+    deadline = time.monotonic() + max(0, int(wait_seconds))
+    while time.monotonic() < deadline:
+        unlocked = _unlocked()
+        if wanted.issubset(set(unlocked)):
+            return {
+                "status": "unlocked",
+                "unlocked": unlocked,
+                "expires_in": store.remaining_seconds(sub),
+                "approval_url": approval_url,
+            }
+        await anyio.sleep(UNLOCK_POLL_INTERVAL_SECONDS)
+
+    unlocked = _unlocked()
+    return {
+        "status": "unlocked" if wanted.issubset(set(unlocked)) else "pending",
+        "unlocked": unlocked,
+        "expires_in": store.remaining_seconds(sub),
+        "approval_url": approval_url,
+        "message": message,
     }
 
 
@@ -660,7 +844,7 @@ def list_db_users(ctx: Context, db_id: Optional[int] = None) -> list[dict]:
 @mcp_auth.require_permissions(mcp_auth.READ)
 def show_databases(ctx: Context, user_id: Optional[int] = None) -> list[dict]:
     user_id = _resolve_user_id(ctx, user_id)
-    tidb = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb = _get_connector(ctx, user_id)
     try:
         return tidb.show_databases()
     except Exception as e:
@@ -686,6 +870,8 @@ def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -
     registry: ConnectionRegistry = ctx.request_context.lifespan_context.registry
     try:
         registry.switch_database(user_id, db_name)
+    except CredentialLockedError:
+        raise _locked_tool_error(user_id)
     except Exception as e:
         log.error(f"Failed to switch database for user {user_id} to {db_name}: {e}")
         raise e
@@ -702,7 +888,7 @@ def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -
 @mcp_auth.require_permissions(mcp_auth.READ)
 def show_tables(ctx: Context, user_id: Optional[int] = None) -> list[str]:
     user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb: TiDBConnector = _get_connector(ctx, user_id)
     try:
         return tidb.show_tables()
     except Exception as e:
@@ -722,7 +908,7 @@ def show_tables(ctx: Context, user_id: Optional[int] = None) -> list[str]:
 @mcp_auth.require_permissions(mcp_auth.READ)
 def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list[dict]:
     user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb: TiDBConnector = _get_connector(ctx, user_id)
     try:
         return tidb.query(sql_stmt)
     except Exception as e:
@@ -745,7 +931,7 @@ def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list
 @mcp_auth.require_permissions(mcp_auth.WRITE, mcp_auth.ADMIN)
 def db_execute(ctx: Context, sql_stmts, user_id: Optional[int] = None) -> list[dict]:
     user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb: TiDBConnector = _get_connector(ctx, user_id)
     try:
         results = tidb.execute(sql_stmts)
         return results
@@ -769,7 +955,7 @@ def db_create_user(
     ctx: Context, username: str, password: str, user_id: Optional[int] = None
 ) -> str:
     user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb: TiDBConnector = _get_connector(ctx, user_id)
     try:
         fullname = tidb.create_user(username, password)
         return f"success, username: {fullname}"
@@ -789,7 +975,7 @@ def db_create_user(
 @mcp_auth.require_permissions(mcp_auth.ADMIN)
 def db_remove_user(ctx: Context, username: str, user_id: Optional[int] = None):
     user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = ctx.request_context.lifespan_context.registry.get(user_id)
+    tidb: TiDBConnector = _get_connector(ctx, user_id)
     try:
         tidb.remove_user(username)
         return f"success, deleted user with username {username}"

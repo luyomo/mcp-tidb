@@ -40,6 +40,7 @@ $ docker run -d \
 | `YOMO_MCP_AUDIENCE` | Optional expected `aud` claim. Unverified when unset. |
 | `YOMO_MCP_REQUIRED_SCOPES` | Optional comma-separated scopes required on every request. |
 | `YOMO_MCP_TOOL_PERMISSIONS` | Per-tool permission overrides, `tool=perm1|perm2;tool2=perm`. |
+| `YOMO_MCP_ADMIN_WEB_URL` | Public base URL of the admin SPA. When set, locked-credential errors and the `unlock_connection` tool return an approval link (`/?unlock=1&user_ids=...`) the user opens to unlock credentials. Unset disables the links. |
 
 Permissions are matched against the token's OAuth scopes and Keycloak roles
 (`realm_access.roles` / `resource_access.<client>.roles`). By default
