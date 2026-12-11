@@ -501,6 +501,31 @@ class MetaStore:
                 raise_error=True,
             )
 
+    def overwrite_k_user_check(self, sub: str, k_user: bytes) -> None:
+        """Re-seal (overwrite) the passphrase check blob for ``sub``.
+
+        Unlike :meth:`verify_k_user` (which only seeds a missing blob), this
+        replaces the existing one.  Used by the change-passphrase flow, where
+        the check blob must move to the new ``K_user``.
+        """
+        self.set_k_user_check(
+            sub,
+            seal_check_blob(k_user=k_user, keyring=self._keyring, sub=sub),
+        )
+
+    def clear_k_user_check(self, sub: str) -> None:
+        """Drop the stored passphrase check blob for ``sub``.
+
+        Used by the forgotten-passphrase reset so the next verification seeds a
+        fresh check blob from the new passphrase.
+        """
+        with self._client.session():
+            self._client.execute(
+                "UPDATE user_keys SET k_user_check = NULL WHERE sub = :sub",
+                {"sub": sub},
+                raise_error=True,
+            )
+
     def verify_k_user(self, sub: str, k_user: bytes) -> bool:
         """Verify ``k_user`` against the stored check blob.
 
@@ -728,6 +753,30 @@ class MetaStore:
                 raise_error=True,
             )
 
+    def clear_owned_envelopes(self, sub: str) -> int:
+        """NULL out every sealed credential envelope owned by ``sub``.
+
+        Connection profiles and user names are kept so the owner can re-register
+        each credential (one by one) after a forgotten passphrase.  Returns how
+        many rows still held a sealed password, i.e. were cleared.
+        """
+        rows = self._client.query(
+            "SELECT COUNT(*) AS n FROM connection_users u JOIN connections c "
+            "ON u.pt_id = c.id WHERE c.sub = :sub AND u.ciphertext IS NOT NULL",
+            {"sub": sub},
+        ).to_list()
+        cleared = int(rows[0]["n"]) if rows else 0
+        with self._client.session():
+            self._client.execute(
+                "UPDATE connection_users u JOIN connections c ON u.pt_id = c.id "
+                "SET u.cred_key_version = NULL, u.hkdf_salt = NULL, "
+                "    u.aes_nonce = NULL, u.ciphertext = NULL "
+                "WHERE c.sub = :sub",
+                {"sub": sub},
+                raise_error=True,
+            )
+        return cleared
+
     # Unlock (RAM-only) ------------------------------------------------------
 
     def list_credential_envelopes(self, sub: str) -> list[dict]:
@@ -739,18 +788,25 @@ class MetaStore:
             {"sub": sub},
         ).to_list()
 
-    def list_keys(self, sub: str) -> list[dict]:
+    def list_keys(self, sub: str, *, include_pending: bool = False) -> list[dict]:
         """List ``sub``'s credential rows joined with their profile context.
 
         Used by the admin API to show which keys exist, which connection each
         belongs to, and (with a live unlock) their unlock status.  Rows without
-        a sealed ciphertext are excluded.
+        a sealed ciphertext are excluded unless ``include_pending`` is set; in
+        that case they are returned too, with ``has_secret`` reporting whether
+        each row still holds a sealed password (``False`` after a forgotten
+        passphrase reset, i.e. pending re-registration).
         """
+        where = "c.sub = :sub"
+        if not include_pending:
+            where += " AND u.ciphertext IS NOT NULL"
         return self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, u.description, "
-            "       c.db_name, c.db_type, c.endpoint, c.port "
+            "       c.db_name, c.db_type, c.endpoint, c.port, "
+            "       u.ciphertext IS NOT NULL AS has_secret "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
-            "WHERE c.sub = :sub AND u.ciphertext IS NOT NULL "
+            f"WHERE {where} "
             "ORDER BY c.id, u.id",
             {"sub": sub},
         ).to_list()

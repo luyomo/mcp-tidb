@@ -92,10 +92,24 @@ export interface KeyInfo {
   port: number
   /** Whether the MCP server currently holds this key in memory. */
   unlocked: boolean
+  /** False when a passphrase reset cleared this credential; it needs re-registering. */
+  has_secret: boolean
 }
 
 export interface KeysResult {
   /** False when the MCP server (unlock state) could not be reached. */
   unlock_available: boolean
   keys: KeyInfo[]
+}
+
+/** Outcome of re-encrypting every credential under a new master passphrase. */
+export interface PassphraseChangeResult {
+  ok: boolean
+  credentials: number
+}
+
+/** Outcome of a forgotten-passphrase reset (cleared credential envelopes). */
+export interface PassphraseResetResult {
+  ok: boolean
+  cleared: number
 }

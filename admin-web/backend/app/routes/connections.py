@@ -29,6 +29,9 @@ from ..schemas import (
     KeysOut,
     LockRequest,
     LockResult,
+    PassphraseChange,
+    PassphraseChangeResult,
+    PassphraseResetResult,
     PassphraseVerify,
     PassphraseVerifyOut,
     UnlockRequest,
@@ -231,13 +234,16 @@ def list_keys(
     token: str = Depends(get_bearer_token),
     sub: str = Depends(get_subject),
     service: AdminService = Depends(get_service),
+    include_pending: bool = False,
 ) -> KeysOut:
     """List the caller's keys, each with its connection profile and unlock state.
 
     The unlock state is read from the MCP server and is best-effort: when it
     cannot be reached the keys are still returned, all reported as locked.
+    ``include_pending`` also returns credentials whose sealed password was
+    cleared by a passphrase reset (``has_secret`` = ``False``).
     """
-    keys = service.list_keys(sub)
+    keys = service.list_keys(sub, include_pending=include_pending)
     unlocked: set[int] = set()
     available = False
     try:
@@ -250,6 +256,63 @@ def list_keys(
         unlock_available=available,
         keys=[{**key, "unlocked": int(key["user_id"]) in unlocked} for key in keys],
     )
+
+
+# -- master passphrase reset -------------------------------------------------
+
+
+def _mcp_lock_all(request: Request, token: str) -> None:
+    """Best-effort: drop the caller's live unlock keys on the MCP server.
+
+    Re-sealing (change) or clearing (reset) the envelopes makes any keys the
+    MCP server already holds stale, so they are dropped.  Failures are ignored:
+    the meta-database change has already been applied.
+    """
+    try:
+        _proxy_mcp(request, token, "/lock", body={"user_ids": None})
+    except Exception:  # noqa: BLE001 - best-effort; never fail the reset
+        pass
+
+
+@router.post("/passphrase/change", response_model=PassphraseChangeResult)
+def change_passphrase(
+    payload: PassphraseChange,
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    sub: str = Depends(get_subject_mfa),
+    service: AdminService = Depends(get_service),
+) -> PassphraseChangeResult:
+    """Re-encrypt every stored credential under a new master passphrase.
+
+    The current passphrase (``old_k_user``) must verify; on success every
+    credential the caller owns is decrypted and re-sealed with ``new_k_user``.
+    Target database passwords are unchanged.
+    """
+    count = service.change_passphrase(
+        sub,
+        old_k_user=_decode_k_user(payload.old_k_user),
+        new_k_user=_decode_k_user(payload.new_k_user),
+    )
+    _mcp_lock_all(request, token)
+    return PassphraseChangeResult(ok=True, credentials=count)
+
+
+@router.post("/passphrase/reset", response_model=PassphraseResetResult)
+def reset_passphrase(
+    request: Request,
+    token: str = Depends(get_bearer_token),
+    sub: str = Depends(get_subject_mfa),
+    service: AdminService = Depends(get_service),
+) -> PassphraseResetResult:
+    """Reset the master passphrase after it was forgotten.
+
+    Clears the caller's passphrase check blob and every sealed credential
+    envelope they own.  The stored passwords are unrecoverable, so the caller
+    re-registers each credential, one by one, under a new passphrase.
+    """
+    cleared = service.reset_all_credentials(sub)
+    _mcp_lock_all(request, token)
+    return PassphraseResetResult(ok=True, cleared=cleared)
 
 
 # -- connection test (declared before the /{db_id} routes) -------------------

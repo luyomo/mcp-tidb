@@ -10,12 +10,14 @@ import {
 } from '../components/ConnectionForm'
 import { UserPanel } from '../components/UserPanel'
 import { UnlockPanel } from '../components/UnlockPanel'
+import { PassphrasePanel } from '../components/PassphrasePanel'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
 import {
   Copy,
   Database,
   Key,
+  Lock,
   LogOut,
   Refresh,
   Plus,
@@ -54,6 +56,7 @@ export function ConnectionsPage() {
   const [testPassphrase, setTestPassphrase] = useState('')
   const [copied, setCopied] = useState(false)
   const [unlockOpen, setUnlockOpen] = useState(false)
+  const [passphraseOpen, setPassphraseOpen] = useState(false)
 
   const onUnauthorized = useCallback(() => {
     void signinRedirect()
@@ -283,6 +286,12 @@ export function ConnectionsPage() {
         >
           <Key width={15} height={15} /> Keys &amp; unlock
         </button>
+        <button
+          onClick={() => setPassphraseOpen((v) => !v)}
+          title="Change or reset your master passphrase"
+        >
+          <Lock width={15} height={15} /> Passphrase
+        </button>
         {mfaVerified ? (
           <span className="pill ok">
             <ShieldCheck width={14} height={14} /> MFA verified
@@ -308,6 +317,10 @@ export function ConnectionsPage() {
 
       {unlockOpen && (
         <UnlockPanel token={token} onUnauthorized={onUnauthorized} />
+      )}
+
+      {passphraseOpen && (
+        <PassphrasePanel token={token} onUnauthorized={onUnauthorized} />
       )}
 
       {error && <div className="banner error">{error}</div>}

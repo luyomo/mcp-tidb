@@ -159,6 +159,9 @@ class KeyOut(BaseModel):
     endpoint: str
     port: int
     unlocked: bool = False
+    #: ``False`` when the sealed password was cleared by a passphrase reset and
+    #: the credential still needs re-registration.
+    has_secret: bool = True
 
 
 class KeysOut(BaseModel):
@@ -166,6 +169,31 @@ class KeysOut(BaseModel):
 
     unlock_available: bool
     keys: list[KeyOut] = Field(default_factory=list)
+
+
+class PassphraseChange(BaseModel):
+    """Rotate the master passphrase, re-encrypting every stored credential."""
+
+    old_k_user: str = Field(
+        ..., description="base64-encoded K_user of the current passphrase"
+    )
+    new_k_user: str = Field(
+        ..., description="base64-encoded K_user of the new passphrase"
+    )
+
+
+class PassphraseChangeResult(BaseModel):
+    """Outcome of re-encrypting every credential under a new passphrase."""
+
+    ok: bool
+    credentials: int = 0
+
+
+class PassphraseResetResult(BaseModel):
+    """Outcome of a forgotten-passphrase reset (cleared credential envelopes)."""
+
+    ok: bool
+    cleared: int = 0
 
 
 class IdentityOut(BaseModel):

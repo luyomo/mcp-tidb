@@ -9,6 +9,8 @@ import type {
   ConnectionUserUpdatePayload,
   KeysResult,
   LockResult,
+  PassphraseChangeResult,
+  PassphraseResetResult,
   PassphraseVerifyResult,
   UnlockResult,
 } from '../types'
@@ -153,5 +155,20 @@ export const api = {
       body: JSON.stringify({ user_ids: userIds ?? null }),
     }),
 
-  listKeys: (token: string) => request<KeysResult>(token, '/api/keys'),
+  listKeys: (token: string, includePending = false) =>
+    request<KeysResult>(
+      token,
+      `/api/keys${includePending ? '?include_pending=true' : ''}`,
+    ),
+
+  changePassphrase: (token: string, oldKUser: string, newKUser: string) =>
+    request<PassphraseChangeResult>(token, '/api/passphrase/change', {
+      method: 'POST',
+      body: JSON.stringify({ old_k_user: oldKUser, new_k_user: newKUser }),
+    }),
+
+  resetPassphrase: (token: string) =>
+    request<PassphraseResetResult>(token, '/api/passphrase/reset', {
+      method: 'POST',
+    }),
 }

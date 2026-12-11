@@ -136,14 +136,18 @@ class AdminService:
     def list_connections(self, sub: str) -> list[dict[str, Any]]:
         return self._meta.list_connections(sub)
 
-    def list_keys(self, sub: str) -> list[dict[str, Any]]:
+    def list_keys(
+        self, sub: str, *, include_pending: bool = False
+    ) -> list[dict[str, Any]]:
         """List the caller's credential keys with their connection context.
 
         Each key is a row in ``connection_users`` joined with its profile, so the
         UI can show which connection a key opens and let the user pick which
-        keys to unlock on the MCP server.
+        keys to unlock on the MCP server.  ``include_pending`` also returns rows
+        whose sealed password was cleared by a passphrase reset (reported via
+        ``has_secret`` = ``False``), so the UI can prompt for re-registration.
         """
-        return self._meta.list_keys(sub)
+        return self._meta.list_keys(sub, include_pending=include_pending)
 
     def get_connection(self, sub: str, db_id: int) -> dict[str, Any]:
         return self._owned_connection(sub, db_id)
@@ -296,3 +300,51 @@ class AdminService:
     def delete_user(self, sub: str, user_id: int) -> None:
         self._owned_user(sub, user_id)
         self._meta.delete_connection_user(user_id)
+
+    # -- master passphrase reset ---------------------------------------------
+
+    def change_passphrase(
+        self, sub: str, *, old_k_user: bytes, new_k_user: bytes
+    ) -> int:
+        """Re-encrypt every credential the caller owns under a new passphrase.
+
+        Verifies the current passphrase (``old_k_user``), then decrypts and
+        re-seals each stored credential with ``new_k_user`` and moves the
+        passphrase check blob to the new key.  Returns how many credentials were
+        re-encrypted.  The target database passwords are never changed.
+        """
+        if self._meta.get_k_user_check(sub) is None:
+            raise ForbiddenError(
+                "No master passphrase is set yet; use the reset flow instead"
+            )
+        if not self._meta.verify_k_user(sub, old_k_user):
+            raise ForbiddenError("The current passphrase is incorrect")
+        rows = self._meta.list_keys(sub)
+        count = 0
+        for row in rows:
+            user_id = int(row["user_id"])
+            target = self._meta.resolve(user_id, k_user=old_k_user)
+            self._meta.update_connection_user_v2(
+                user_id,
+                user_name=target.user_name,
+                password=target.password,
+                k_user=new_k_user,
+                description=row["description"] or "",
+            )
+            count += 1
+        self._meta.overwrite_k_user_check(sub, new_k_user)
+        return count
+
+    def reset_all_credentials(self, sub: str) -> int:
+        """Reset the caller's passphrase material after a forgotten passphrase.
+
+        Drops the passphrase check blob and clears every sealed credential
+        envelope the caller owns.  The sealed passwords are unrecoverable
+        without the old passphrase, so they are removed and the owner
+        re-registers each credential (one by one) under a new passphrase.
+        Connection profiles and user names are kept.  Returns how many sealed
+        credentials were cleared.
+        """
+        cleared = self._meta.clear_owned_envelopes(sub)
+        self._meta.clear_k_user_check(sub)
+        return cleared
