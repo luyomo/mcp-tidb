@@ -2,7 +2,7 @@
 
 A remote [MCP](https://modelcontextprotocol.io) server that lets an AI agent (Trae, Claude Code, Cursor, VS Code, …) query and manage your TiDB databases.
 
-- **Endpoint:** `https://mcp.tidbkit.com/sse`
+- **Endpoint:** `https://mcp.tidbkit.com/mcp`
 - **Login:** your own account on `https://auth.tidbkit.com` (realm `mcp`), with 2FA
 - **Credentials:** registered at `https://mcp-admin.tidbkit.com` and encrypted — see [§4](#4-how-your-credentials-are-stored-safely)
 
@@ -25,17 +25,17 @@ Pick a path:
 
 ### 1.2 Configure the MCP server
 
-Add a **remote / SSE** MCP server to your client:
+Add a **remote (Streamable HTTP)** MCP server to your client:
 
 ```
-https://mcp.tidbkit.com/sse
+https://mcp.tidbkit.com/mcp
 ```
 
 | Client | How |
 | --- | --- |
-| Trae | Settings → MCP → Add → transport **SSE** |
+| Trae | Settings → MCP → Add → transport **Streamable HTTP** |
 | Claude Code (VS Code) | [§3](#3-claude-code-in-vs-code) |
-| Cursor / VS Code | add an SSE MCP server |
+| Cursor / VS Code | add a Streamable HTTP MCP server |
 
 ### 1.3 Use the MCP server
 
@@ -59,7 +59,7 @@ Same as [§1.1](#11-save-your-tidb-credential-web).
 
 ```bash
 mkdir -p ~/.yomo-mcp/bin && cd ~/.yomo-mcp/bin
-curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/sse_bridge.py
+curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/http_bridge.py
 curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/device_code_login.py
 ```
 
@@ -74,7 +74,7 @@ Add a **stdio** MCP server to Trae:
   "mcpServers": {
     "tidb": {
       "command": "uv",
-      "args": ["run", "/home/<you>/.yomo-mcp/bin/sse_bridge.py"]
+      "args": ["run", "/home/<you>/.yomo-mcp/bin/http_bridge.py"]
     }
   }
 }
@@ -104,12 +104,12 @@ cat ~/.yomo-mcp/login-url.txt
 2. Add the server and log in from the VS Code terminal:
 
 ```bash
-claude mcp add --transport sse tidb https://mcp.tidbkit.com/sse
+claude mcp add --transport http tidb https://mcp.tidbkit.com/mcp
 claude mcp login tidb
 claude mcp list
 ```
 
-Claude Code runs the OAuth (PKCE) flow itself — no bridge needed. Cursor and the VS Code Copilot agent work the same way: add `https://mcp.tidbkit.com/sse` as an SSE server.
+Claude Code runs the OAuth (PKCE) flow itself — no bridge needed. Cursor and the VS Code Copilot agent work the same way: add `https://mcp.tidbkit.com/mcp` as a Streamable HTTP server.
 
 ---
 

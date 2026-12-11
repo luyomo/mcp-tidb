@@ -1,18 +1,19 @@
-# Using the yomo MCP server from Trae (stdio ↔ SSE bridge)
+# Using the yomo MCP server from Trae (stdio ↔ Streamable HTTP bridge)
 
-The `yomo-test-db` MCP server is a **remote SSE server protected by OAuth 2.0**
-(Keycloak). Trae's MCP connector can only speak **stdio** with **static headers** —
-it cannot run the OAuth device-flow or refresh a 5-minute token. This bridge fills
-that gap: Trae launches it as a normal local (stdio) MCP server, and the bridge
-opens the authenticated SSE connection upstream, refreshing tokens on its own.
+The `yomo-test-db` MCP server is a **remote Streamable HTTP server protected by
+OAuth 2.0** (Keycloak). Trae's MCP connector can only speak **stdio** with
+**static headers** — it cannot run the OAuth device-flow or refresh a
+5-minute token. This bridge fills that gap: Trae launches it as a normal local
+(stdio) MCP server, and the bridge opens the authenticated Streamable HTTP
+session upstream, refreshing tokens on its own.
 
 ```
-Trae  ──stdio (JSON-RPC)──▶  sse_bridge.py  ──HTTPS + Bearer──▶  https://mcp.tidbkit.com/sse
+Trae  ──stdio (JSON-RPC)──▶  http_bridge.py  ──HTTPS + Bearer──▶  https://mcp.tidbkit.com/mcp
                                      │
                                      └── Keycloak device-flow / refresh ──▶  https://auth.tidbkit.com
 ```
 
-* `scripts/sse_bridge.py` — the bridge (stdio on stdin/stdout, SSE upstream).
+* `scripts/http_bridge.py` — the bridge (stdio on stdin/stdout, Streamable HTTP upstream).
 * `scripts/device_code_login.py` — one-time browser login that caches tokens.
 
 Both scripts declare their own dependencies inline (PEP 723), so **`uv run …` is the
@@ -34,11 +35,11 @@ server log.
   ```
 
   On first `uv run`, uv reads the inline metadata in the script and provisions
-  `httpx` + `httpx-sse` into a cached environment automatically.
+  the MCP SDK into a cached environment automatically.
 - Network access to `auth.tidbkit.com` and `mcp.tidbkit.com`.
 - A browser on any device to approve the login (a phone is fine).
 
-> A plain `python3` works too, *if* `httpx`/`httpx-sse` are already installed for it
+> A plain `python3` works too, *if* the `mcp` package is already installed for it
 > (e.g. the project venv). `uv` just removes that setup step.
 
 ---
@@ -79,13 +80,12 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-| uv run scripts/sse_bridge.py
+| uv run scripts/http_bridge.py
 ```
 
-Expected: stderr shows `[sse-bridge] connected to …` and `message endpoint: …`,
-stdout shows the `initialize` result (server `yomo_mcp`) and a `tools/list`
-result listing the 10 tools. If you see a `401`/`invalid_token` error instead,
-re-run step 2.
+Expected: stderr shows `[http-bridge] connected to …`, stdout shows the
+`initialize` result (server `yomo_mcp`) and a `tools/list` result listing the
+10 tools. If you see a `401`/`invalid_token` error instead, re-run step 2.
 
 ---
 
@@ -100,7 +100,7 @@ this snippet (adjust the path if your checkout lives elsewhere):
   "mcpServers": {
     "yomo-test-db": {
       "command": "uv",
-      "args": ["run", "/home/ubuntu/workspace/tidb-mcp/scripts/sse_bridge.py"]
+      "args": ["run", "/home/ubuntu/workspace/tidb-mcp/scripts/http_bridge.py"]
     }
   }
 }
@@ -108,8 +108,8 @@ this snippet (adjust the path if your checkout lives elsewhere):
 
 - `command` — `uv` (Trae ships `uv` on its PATH). If Trae can't find it, use the
   absolute path from `which uv`.
-- `args` — the bridge script. Add `--url …` only if your SSE endpoint differs from
-  the default `https://mcp.tidbkit.com/sse`.
+- `args` — the bridge script. Add `--url …` only if your Streamable HTTP endpoint
+  differs from the default `https://mcp.tidbkit.com/mcp`.
 
 Save, then enable/restart the server. Trae spawns the bridge, the bridge
 re-attaches with the cached token, and the tools appear as usual.
@@ -128,8 +128,10 @@ re-attaches with the cached token, and the tools appear as usual.
 | access token | ~300 s | the bridge, automatically, before each request |
 | refresh token | ~1800 s | used by the bridge to mint new access tokens without a browser |
 
-- The bridge re-derives the bearer **per request**, so the SSE stream stays open
-  across access-token rotations.
+- The Streamable HTTP transport issues one HTTP request per MCP message, and the
+  bridge re-derives the bearer **per request** (via an httpx auth flow), so the
+  session stays alive across the short-lived access token's rotations. A `401`
+  from the server triggers one forced refresh-and-retry.
 - When the refresh token finally expires (after ~30 min idle), the next request
   triggers a **new device login**. The approval URL and code are written to
   `~/.yomo-mcp/login-url.txt` so you never have to dig through client logs:
@@ -158,7 +160,7 @@ re-attaches with the cached token, and the tools appear as usual.
 | Symptom | Cause / fix |
 | ------- | ----------- |
 | `command not found: uv` | Install `uv` (step 1), or set `command` to its absolute path (`which uv`). |
-| `fatal: ModuleNotFoundError: No module named 'httpx'` (or `httpx_sse`) | You ran it with a `python3` that lacks the deps — use `uv run`, or install `httpx httpx-sse` for that interpreter. |
+| `fatal: ModuleNotFoundError: No module named 'mcp'` | You ran it with a `python3` that lacks the MCP SDK — use `uv run`, or install `mcp` for that interpreter. |
 | `fatal: HTTPStatusError: … 401` at startup | Token missing/expired. Re-run step 2. |
 | `token refresh failed (…); starting a new login` then a long pause | Refresh token expired — read the URL from `~/.yomo-mcp/login-url.txt` and approve it. |
 | Can't find the approval URL in the client | It's in `~/.yomo-mcp/login-url.txt` (and on stderr). `cat ~/.yomo-mcp/login-url.txt`. |
@@ -166,7 +168,7 @@ re-attaches with the cached token, and the tools appear as usual.
 | Tools list is stale (missing `use_connection`) | You are talking to a different/older server. Confirm the `--url` value. |
 
 Watch stderr for diagnostics; the bridge logs `connected to …`,
-`message endpoint: …`, `refreshed access token`, `upstream POST failed: HTTP …`,
+`refreshed access token`, `upstream rejected the token; refreshing and retrying`,
 and the device-login URL when re-authentication is needed.
 
 ---
@@ -186,19 +188,18 @@ and the device-login URL when re-authentication is needed.
 ## 8. All options
 
 ```bash
-uv run scripts/sse_bridge.py --help
+uv run scripts/http_bridge.py --help
 ```
 
 | Flag | Default | Meaning |
 | ---- | ------- | ------- |
-| `--url` | `https://mcp.tidbkit.com/sse` | MCP SSE endpoint |
+| `--url` | `https://mcp.tidbkit.com/mcp` | MCP Streamable HTTP endpoint |
 | `--tokens` | `~/.yomo-mcp/tokens.json` | cached tokens file |
 | `--login-file` | `~/.yomo-mcp/login-url.txt` | where the pending device-login approval URL is written |
 | `--issuer` | `https://auth.tidbkit.com/realms/mcp` | Keycloak realm issuer |
 | `--client-id` | `tidb-mcp-trae` | public client id |
 | `--client-secret` | — | only for confidential clients |
 | `--refresh-skew` | `30` | refresh the token this many seconds before expiry |
-| `--sse-timeout` | `0` | idle read timeout for the SSE stream in seconds (`0` = never time out) |
 
 ---
 
@@ -210,7 +211,7 @@ The two files are published in the public repo
 
 ```bash
 mkdir -p ~/.yomo-mcp/bin && cd ~/.yomo-mcp/bin
-curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/sse_bridge.py
+curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/http_bridge.py
 curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/device_code_login.py
 ```
 
@@ -226,6 +227,6 @@ file between users.
 
 **Clients that support remote-MCP OAuth** (Claude, Cursor, VS Code, …) don't need
 the bridge at all: the server advertises RFC 9728 protected-resource metadata, so
-those clients can connect to `https://mcp.tidbkit.com/sse` directly and run the
+those clients can connect to `https://mcp.tidbkit.com/mcp` directly and run the
 browser login themselves. Trae does not support that yet, so Trae users need the
 bridge above.

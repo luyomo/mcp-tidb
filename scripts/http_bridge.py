@@ -2,64 +2,66 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#     "httpx>=0.27",
-#     "httpx-sse>=0.4",
+#     "mcp>=2.0.0,<3",
 # ]
 # ///
-"""stdio <-> SSE bridge for the yomo MCP server.
+"""stdio <-> Streamable HTTP bridge for the yomo MCP server.
 
 Lets a client that can only launch a local process (stdio transport) talk to the
-remote, OAuth-protected SSE server.  The bridge:
+remote, OAuth-protected Streamable HTTP MCP server. The bridge:
 
   1. loads (and, if needed, refreshes) a Keycloak access token from a cached
      tokens file,
-  2. opens the SSE stream to the server with a ``Bearer`` token,
+  2. opens a Streamable HTTP session to the server, injecting a *fresh* ``Bearer``
+     token on every HTTP request,
   3. transparently forwards MCP JSON-RPC messages in both directions.
 
 stdout carries *only* JSON-RPC (one message per line); every human-facing message
 goes to stderr, so the client can treat the child process as a normal MCP server.
 
-The access token is short-lived (minutes), so the bearer is re-derived for every
-upstream POST; the SSE stream itself stays open across token rotations.  If the
-cached refresh token can no longer be used, a fresh device-code login is started
-and its approval URL is printed to stderr.
+Unlike the legacy SSE transport there is no long-lived server stream pinned to a
+single token: the Streamable HTTP transport issues one HTTP request per JSON-RPC
+message, so the short-lived access token is re-derived per request and rotations
+(the ~5-minute access token) stay invisible to the session.
 
 Usage (as an MCP stdio server):
-    uv run scripts/sse_bridge.py
+    uv run scripts/http_bridge.py
 
 Standalone debug:
-    uv run scripts/sse_bridge.py --tokens ~/.yomo-mcp/tokens.json
+    uv run scripts/http_bridge.py --tokens ~/.yomo-mcp/tokens.json
 
-``uv`` provisions httpx/httpx-sse from the inline metadata above, so no virtualenv
-or ``pip install`` is needed.  This file and its sibling ``device_code_login.py``
+``uv`` provisions the MCP SDK from the inline metadata above, so no virtualenv or
+``pip install`` is needed.  This file and its sibling ``device_code_login.py``
 must sit in the same directory.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import sys
 import threading
 import time
-import urllib.parse
 
-import httpx
-from httpx_sse import aconnect_sse
+import anyio
+import httpx2
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.stdio import stdio_server
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import device_code_login as dcl  # noqa: E402  (same directory)
 
-DEFAULT_URL = "https://mcp.tidbkit.com/sse"
+DEFAULT_URL = "https://mcp.tidbkit.com/mcp"
 DEFAULT_TOKENS = "~/.yomo-mcp/tokens.json"
 #: Refresh the access token this many seconds before it actually expires.
 DEFAULT_REFRESH_SKEW = 30.0
 #: Where the pending device-login approval URL is written, so the approval
 #: link is always one ``cat`` away regardless of how the client captures stderr.
 DEFAULT_LOGIN_FILE = "~/.yomo-mcp/login-url.txt"
+#: The transport may hold a response stream open, so keep the read timeout long.
+DEFAULT_READ_TIMEOUT = 300.0
 
 _log_lock = threading.Lock()
 
@@ -67,7 +69,7 @@ _log_lock = threading.Lock()
 def _log(message: str) -> None:
     """Write a diagnostic line to stderr (never to stdout)."""
     with _log_lock:
-        print(f"[sse-bridge] {message}", file=sys.stderr, flush=True)
+        print(f"[http-bridge] {message}", file=sys.stderr, flush=True)
 
 
 class TokenManager:
@@ -226,126 +228,75 @@ class TokenManager:
         return tokens["access_token"]
 
 
-def _write_stdout(data: str) -> None:
-    """Forward one upstream JSON-RPC message to the client (stdout).
+class BearerAuth(httpx2.Auth):
+    """Attach a fresh Keycloak access token to every outbound HTTP request.
 
-    The payload is re-serialised so a message can never span multiple lines.
+    The Streamable HTTP transport issues one HTTP request per JSON-RPC message,
+    so deriving the bearer in the auth flow (rather than passing a static header
+    captured at connect time) keeps the session alive across the short-lived
+    access token's rotations.  A ``401`` triggers exactly one forced refresh and
+    retry.
     """
-    try:
-        message = json.loads(data)
-    except ValueError:
-        _log("dropping non-JSON message from upstream")
-        return
-    sys.stdout.write(json.dumps(message, separators=(",", ":"), ensure_ascii=False))
-    sys.stdout.write("\n")
-    sys.stdout.flush()
+
+    def __init__(self, tokens: TokenManager) -> None:
+        self._tokens = tokens
+
+    async def async_auth_flow(self, request: httpx2.Request):  # type: ignore[override]
+        token = await anyio.to_thread.run_sync(self._tokens.access_token)
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        if response.status_code == 401:
+            _log("upstream rejected the token; refreshing and retrying")
+            await response.aread()
+            token = await anyio.to_thread.run_sync(self._tokens.access_token, True)
+            request.headers["Authorization"] = f"Bearer {token}"
+            yield request
 
 
-def _stdin_reader(
-    queue: "asyncio.Queue[str | None]", loop: asyncio.AbstractEventLoop
-) -> None:
-    """Blocking stdin pump (runs in a thread): push lines, then a sentinel on EOF."""
-    try:
-        for line in sys.stdin:
-            line = line.strip()
-            if line:
-                loop.call_soon_threadsafe(queue.put_nowait, line)
-    except Exception as exc:  # pragma: no cover - defensive
-        _log(f"stdin reader stopped: {exc}")
-    finally:
-        loop.call_soon_threadsafe(queue.put_nowait, None)
-
-
-async def _run(tokens: TokenManager, url: str, sse_read_timeout: float | None) -> None:
-    loop = asyncio.get_running_loop()
-    stdin_queue: asyncio.Queue[str | None] = asyncio.Queue()
-    threading.Thread(
-        target=_stdin_reader, args=(stdin_queue, loop), daemon=True
-    ).start()
-
-    connect_timeout = httpx.Timeout(
-        connect=15.0, read=sse_read_timeout, write=30.0, pool=15.0
+async def _bridge(url: str, tokens: TokenManager) -> None:
+    """Run the bidirectional pump between local stdio and the remote endpoint."""
+    client = httpx2.AsyncClient(
+        timeout=httpx2.Timeout(30.0, read=DEFAULT_READ_TIMEOUT),
+        auth=BearerAuth(tokens),
     )
-    headers = {"Accept": "text/event-stream"}
+    async with client:
+        async with streamable_http_client(url, http_client=client) as (
+            remote_read,
+            remote_write,
+        ):
+            _log(f"connected to {url}")
+            async with stdio_server() as (local_read, local_write):
 
-    async with httpx.AsyncClient(timeout=connect_timeout) as client:
-        for attempt in (1, 2):
-            # On the retry, force a token refresh in case the server rejected a
-            # still-unexpired (but revoked/rotated) token with a 401.
-            token = await asyncio.to_thread(tokens.access_token, attempt == 2)
-            stream_headers = dict(headers, Authorization=f"Bearer {token}")
-            try:
-                async with aconnect_sse(
-                    client, "GET", url, headers=stream_headers
-                ) as event_source:
-                    event_source.response.raise_for_status()
-                    _log(f"connected to {url}")
-                    await _pump(client, url, event_source, stdin_queue, tokens)
-                    return
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                if status == 401 and attempt == 1:
-                    _log("upstream rejected the token; re-authenticating")
-                    continue
-                raise
+                async def pump_local() -> None:
+                    # stdin (the client's JSON-RPC) -> upstream.  On EOF the
+                    # client has closed us: shut the whole bridge down.
+                    async for message in local_read:
+                        if isinstance(message, Exception):
+                            _log(f"client stream error: {message!r}")
+                            continue
+                        await remote_write.send(message)
+                    _log("client closed stdin; shutting down")
 
+                async def pump_remote() -> None:
+                    # upstream (JSON-RPC responses/notifications) -> stdout.
+                    async for message in remote_read:
+                        if isinstance(message, Exception):
+                            _log(f"server stream error: {message!r}")
+                            continue
+                        await local_write.send(message)
 
-async def _pump(
-    client: "httpx.AsyncClient",
-    url: str,
-    event_source,
-    stdin_queue: "asyncio.Queue[str | None]",
-    tokens: TokenManager,
-) -> None:
-    endpoint: dict[str, str | None] = {"url": None}
-    endpoint_ready = asyncio.Event()
-
-    async def upstream_reader() -> None:
-        async for event in event_source.aiter_sse():
-            if event.event == "endpoint":
-                endpoint["url"] = urllib.parse.urljoin(url, event.data)
-                _log(f"message endpoint: {endpoint['url']}")
-                endpoint_ready.set()
-            elif event.event == "message":
-                _write_stdout(event.data)
-
-    async def downstream_writer() -> None:
-        await endpoint_ready.wait()
-        assert endpoint["url"]
-        while True:
-            line = await stdin_queue.get()
-            if line is None:  # client closed stdin
-                return
-            token = await asyncio.to_thread(tokens.access_token)
-            response = await client.post(
-                endpoint["url"],
-                content=line.encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-            )
-            if response.status_code >= 400:
-                _log(f"upstream POST failed: HTTP {response.status_code}")
-
-    tasks = [
-        asyncio.create_task(upstream_reader()),
-        asyncio.create_task(downstream_writer()),
-    ]
-    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in tasks:
-        if not task.done():
-            task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    for task in done:
-        exc = task.exception()
-        if exc is not None:
-            raise exc
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(pump_local)
+                    tg.start_soon(pump_remote)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="stdio <-> SSE bridge (yomo MCP)")
-    parser.add_argument("--url", default=DEFAULT_URL, help="MCP SSE endpoint URL")
+    parser = argparse.ArgumentParser(
+        description="stdio <-> Streamable HTTP bridge (yomo MCP)"
+    )
+    parser.add_argument(
+        "--url", default=DEFAULT_URL, help="MCP Streamable HTTP endpoint URL"
+    )
     parser.add_argument("--tokens", default=DEFAULT_TOKENS, help="cached tokens JSON")
     parser.add_argument(
         "--login-file",
@@ -367,20 +318,7 @@ def main() -> None:
         default=DEFAULT_REFRESH_SKEW,
         help="refresh the token this many seconds before expiry",
     )
-    parser.add_argument(
-        "--sse-timeout",
-        type=float,
-        default=0.0,
-        help="idle read timeout for the SSE stream in seconds (0 = never time out)",
-    )
     args = parser.parse_args()
-
-    # The MCP stdio protocol is UTF-8, newline-delimited JSON.
-    for stream in (sys.stdin, sys.stdout):
-        try:
-            stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
-        except (AttributeError, ValueError):
-            pass
 
     tokens = TokenManager(
         tokens_path=args.tokens,
@@ -390,10 +328,9 @@ def main() -> None:
         refresh_skew=args.refresh_skew,
         login_file=args.login_file,
     )
-    read_timeout = args.sse_timeout if args.sse_timeout > 0 else None
 
     try:
-        asyncio.run(_run(tokens, args.url, read_timeout))
+        anyio.run(_bridge, args.url, tokens)
     except KeyboardInterrupt:
         pass
     except Exception as exc:  # surface a readable reason on the client side

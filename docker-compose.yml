@@ -1,4 +1,4 @@
-# Start the yomo MCP server (SSE transport) with Docker Compose.
+# Start the yomo MCP server (streamable-http transport) with Docker Compose.
 #
 #   1. Apply the meta schema first (see docs/ddl/yomo_mcp_meta.sql).
 #   2. Put the meta DB connection + server key (K_SERVER_V1) in a project-root `.env`.
@@ -27,10 +27,10 @@ services:
       TIDB_USERNAME: ${TIDB_USERNAME:-root}
       TIDB_PASSWORD: ${TIDB_PASSWORD:-}
       YOMO_MCP_META_DATABASE: ${YOMO_MCP_META_DATABASE:-yomo_mcp_meta}
-      # --- OAuth 2.0 auth for SSE (this server is an RFC 9728 resource server) ---
+      # --- OAuth 2.0 auth for the HTTP transport (this server is an RFC 9728 resource server) ---
       # Setting YOMO_MCP_RESOURCE_URL enables auth: use this server's public URL
-      # WITHOUT the /sse path. Leave empty to run unauthenticated (dev only).
-      # For production: https://mcp.tidbkit.com
+      # WITHOUT any path (the MCP endpoint itself is /mcp). Leave empty to run
+      # unauthenticated (dev only). For production: https://mcp.tidbkit.com
       YOMO_MCP_RESOURCE_URL: ${YOMO_MCP_RESOURCE_URL:-}
       # Authorization server (Keycloak) discovery document. Optional: the code
       # default already points at the tidbkit realm, so this is only needed if the

@@ -11,12 +11,12 @@
 
 This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yomo` MCP server**:
 
-- An MCP server (SSE + stdio) exposed as the `yomo-mcp-server` console script, containerized with a `Dockerfile` and `docker-compose.yml`.
+- An MCP server (Streamable HTTP + stdio) exposed as the `yomo-mcp-server` console script, containerized with a `Dockerfile` and `docker-compose.yml`.
 - **OAuth 2.0 resource-server authentication** (RFC 9728) backed by Keycloak — clients discover the realm from the server's `401` challenge and run the login themselves.
 - A **per-user connection registry**: each user owns connection profiles and database users, scoped by the OIDC `sub` claim.
 - **Two-layer credential protection** (Argon2id + HKDF-SHA256 + AES-256-GCM) with a per-user master passphrase.
 - An **admin web portal** (`admin-web/`) for registering connections, with a FastAPI backend and a React (OIDC + PKCE) SPA.
-- Client-side **login tooling** for clients without native remote-MCP OAuth: a device-code login helper and a stdio ↔ SSE bridge.
+- Client-side **login tooling** for clients without native remote-MCP OAuth: a device-code login helper and a stdio ↔ Streamable HTTP bridge.
 
 ---
 
@@ -25,13 +25,13 @@ This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yom
 ### yomo MCP server
 
 - Migrated the server from FastMCP to `MCPServer` and bumped the `mcp` dependency to 2.x ([1ca88ac](file:///home/ubuntu/workspace/tidb-mcp/pytidb/ext/mcp/server.py)).
-- Added the `yomo-mcp-server` CLI with `--transport {stdio,sse}`, `--host`, `--port`.
-- Added `Dockerfile` and `docker-compose.yml` for running the SSE server.
+- Added the `yomo-mcp-server` CLI with `--transport {stdio,streamable-http}`, `--host`, `--port`, `--path`.
+- Added `Dockerfile` and `docker-compose.yml` for running the Streamable HTTP server.
 - Renamed the server/tooling to **yomo MCP**.
 
 ### Authentication & authorization
 
-- The SSE transport can run as an **OAuth 2.0 resource server** (RFC 9728). Set `YOMO_MCP_RESOURCE_URL` to enable it; unauthenticated requests get `401` + a `WWW-Authenticate` header pointing at the protected-resource metadata, so OAuth-capable clients start the PKCE flow automatically.
+- The Streamable HTTP transport can run as an **OAuth 2.0 resource server** (RFC 9728). Set `YOMO_MCP_RESOURCE_URL` to enable it; unauthenticated requests get `401` + a `WWW-Authenticate` header pointing at the protected-resource metadata, so OAuth-capable clients start the PKCE flow automatically.
 - Access tokens are verified against a Keycloak realm (`iss` / `aud` / scopes).
 - **Per-tool permissions** via OAuth scopes and Keycloak roles: reads (`show_databases`, `switch_database`, `show_tables`, `db_query`) require `tidb-mcp:read`; `db_execute` requires `tidb-mcp:write`/`tidb-mcp:admin`; `db_create_user`/`db_remove_user` require `tidb-mcp:admin`.
 
@@ -54,8 +54,8 @@ This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yom
 ### Client login tooling (for clients without native OAuth)
 
 - `scripts/device_code_login.py` — OAuth 2.0 Device Authorization Grant (RFC 8628) helper, stdlib-only, for headless/remote hosts where a localhost redirect is unreachable. Caches tokens (chmod 600) and refreshes them without a browser.
-- `scripts/sse_bridge.py` — a **stdio ↔ SSE bridge** so a client that only launches a local process can talk to the remote, OAuth-protected SSE server. It manages token refresh and, when the refresh token expires, writes the pending approval URL to `~/.yomo-mcp/login-url.txt`.
-- See [scripts/README-sse-bridge.md](file:///home/ubuntu/workspace/tidb-mcp/scripts/README-sse-bridge.md) for the full setup guide.
+- `scripts/http_bridge.py` — a **stdio ↔ Streamable HTTP bridge** so a client that only launches a local process can talk to the remote, OAuth-protected Streamable HTTP server. It manages token refresh and, when the refresh token expires, writes the pending approval URL to `~/.yomo-mcp/login-url.txt`.
+- See [scripts/README.md](file:///home/ubuntu/workspace/tidb-mcp/scripts/README.md) for the full setup guide.
 
 ---
 
@@ -65,23 +65,23 @@ Everything lives in the public repo **https://github.com/luyomo/mcp-tidb** (`mai
 
 ```bash
 mkdir -p ~/.yomo-mcp/bin && cd ~/.yomo-mcp/bin
-curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/sse_bridge.py
+curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/http_bridge.py
 curl -fsSLO https://raw.githubusercontent.com/luyomo/mcp-tidb/main/scripts/device_code_login.py
 ```
 
-> Both files must sit in the **same directory** — `sse_bridge.py` imports `device_code_login.py` from its own folder. `uv run` provisions `httpx`/`httpx-sse` from the scripts' inline metadata, so no virtualenv or `pip install` is needed.
+> Both files must sit in the **same directory** — `http_bridge.py` imports `device_code_login.py` from its own folder. `uv run` provisions the MCP SDK from the scripts' inline metadata, so no virtualenv or `pip install` is needed.
 
 ---
 
 ## How to connect
 
-Requirements for all clients: network access to `auth.tidbkit.com` and `mcp.tidbkit.com`, the SSE endpoint `https://mcp.tidbkit.com/sse`, and a browser (or a phone) to approve the login.
+Requirements for all clients: network access to `auth.tidbkit.com` and `mcp.tidbkit.com`, the Streamable HTTP endpoint `https://mcp.tidbkit.com/mcp`, and a browser (or a phone) to approve the login.
 
 ### 1. Trae — local desktop (PKCE)
 
 On a machine where a browser can reach `localhost`, Trae's built-in remote-MCP connector performs the OAuth **Authorization Code + PKCE** flow directly:
 
-1. In Trae, add an MCP server with transport **SSE** and URL `https://mcp.tidbkit.com/sse`.
+1. In Trae, add an MCP server with transport **Streamable HTTP** and URL `https://mcp.tidbkit.com/mcp`.
 2. Trae opens a browser for the Keycloak login (`auth.tidbkit.com`, realm `mcp`) and completes the PKCE redirect on a localhost callback.
 3. After approval, the 10 `yomo_mcp` tools appear and Trae refreshes the token on its own.
 
@@ -89,7 +89,7 @@ No script is needed for this case.
 
 ### 2. Trae — remote / headless host (device-code bridge)
 
-When Trae runs over SSH / in a container, the localhost redirect cannot be reached, so log in with the **device-code script** and proxy SSE through the stdio bridge.
+When Trae runs over SSH / in a container, the localhost redirect cannot be reached, so log in with the **device-code script** and proxy Streamable HTTP through the stdio bridge.
 
 One-time login (approve on any device — a phone is fine):
 
@@ -105,7 +105,7 @@ Configure Trae (Settings → MCP → add server, transport **stdio**):
   "mcpServers": {
     "yomo-test-db": {
       "command": "uv",
-      "args": ["run", "/home/ubuntu/workspace/tidb-mcp/scripts/sse_bridge.py"]
+      "args": ["run", "/home/ubuntu/workspace/tidb-mcp/scripts/http_bridge.py"]
     }
   }
 }
@@ -123,7 +123,7 @@ These clients support remote-MCP OAuth, so they discover the Keycloak realm from
 
 ```bash
 # Add the server
-claude mcp add --transport sse yomo-test-db https://mcp.tidbkit.com/sse
+claude mcp add --transport http yomo-test-db https://mcp.tidbkit.com/mcp
 
 # Start the login (opens a browser for the Keycloak PKCE flow)
 claude mcp login yomo-test-db
@@ -132,7 +132,7 @@ claude mcp login yomo-test-db
 claude mcp list
 ```
 
-Cursor / VS Code: register `https://mcp.tidbkit.com/sse` as an SSE/remote MCP server and complete the browser login the client prompts for.
+Cursor / VS Code: register `https://mcp.tidbkit.com/mcp` as a Streamable HTTP/remote MCP server and complete the browser login the client prompts for.
 
 ---
 
@@ -157,4 +157,4 @@ Cursor / VS Code: register `https://mcp.tidbkit.com/sse` as an SSE/remote MCP se
 
 - Apply `docs/ddl/yomo_mcp_meta.sql` before first use; it now creates the `connection_users` envelope columns and the `user_keys` table in one pass (there are no separate migration files).
 - Set identical `K_SERVER_V1` and `ACTIVE_SERVER_KEY_VERSION` on both the admin API and the MCP server, and keep the `K_SERVER_V*` keys stable, or stored credentials can no longer be decrypted.
-- `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `sse` only.
+- `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `streamable-http` only.

@@ -15,4 +15,4 @@ RUN uv pip install --system ".[mcp]"
 
 EXPOSE 8080
 
-ENTRYPOINT ["yomo-mcp-server", "--transport", "sse", "--port", "8080", "--host", "0.0.0.0"]
+ENTRYPOINT ["yomo-mcp-server", "--transport", "streamable-http", "--port", "8080", "--host", "0.0.0.0"]

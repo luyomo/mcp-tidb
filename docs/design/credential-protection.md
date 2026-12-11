@@ -39,7 +39,7 @@ This document describes (a) the current design, (b) the gaps that remain, and
 
 | Component | Location | Role |
 | :--- | :--- | :--- |
-| MCP server | `pytidb/ext/mcp/server.py` | SSE + stdio transport; OAuth 2.0 resource server (RFC 9728) |
+| MCP server | `pytidb/ext/mcp/server.py` | Streamable HTTP + stdio transport; OAuth 2.0 resource server (RFC 9728) |
 | MCP auth | `pytidb/ext/mcp/auth.py` | Keycloak token verification + per-tool permissions |
 | Meta store | `pytidb/ext/mcp/store.py` | Reads/writes the meta tables; seals/opens credentials |
 | Admin API | `admin-web/backend` (FastAPI) | Writes meta rows scoped to the caller's `sub` |

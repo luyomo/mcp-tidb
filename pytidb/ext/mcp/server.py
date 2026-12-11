@@ -253,7 +253,7 @@ async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
             meta_client.disconnect()
 
 
-# Authentication / authorization (enforced on the SSE transport)
+# Authentication / authorization (enforced on the streamable-http transport)
 #
 # Authentication is enabled by setting YOMO_MCP_RESOURCE_URL to this server's
 # public URL. The server then acts as an OAuth 2.0 resource server: requests without
@@ -510,7 +510,7 @@ async def lock_route(request: Request) -> Response:
 
 
 # The unlock store is process-wide (the route runs outside any MCP session), so
-# it is NOT cleared when an SSE connection closes -- other sessions may still
+# it is NOT cleared when an HTTP session closes -- other sessions may still
 # need it.  Wipe it once, at process exit.
 atexit.register(get_unlock_store().clear)
 
