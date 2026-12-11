@@ -3,6 +3,7 @@ import { api, ApiError } from '../api/client'
 import { useMfaVerified } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
+import { SecretInput } from './SecretInput'
 import {
   AlertTriangle,
   Database,
@@ -57,6 +58,10 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
   // The passphrase that encrypted the first credential in this reset session; a
   // different one is rejected so a single master passphrase stays consistent.
   const [savedPassphrase, setSavedPassphrase] = useState<string | null>(null)
+  // Whether the typed passphrase is known to differ from the master passphrase
+  // already in use (checked locally, or against the server check blob after a
+  // reload, when the in-memory passphrase is gone).
+  const [passMismatch, setPassMismatch] = useState(false)
   const [rowTests, setRowTests] = useState<
     Record<number, { ok: boolean; message: string }>
   >({})
@@ -90,6 +95,44 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
   }, [load])
 
   const pending = keys.filter((key) => !key.has_secret)
+
+  // A master passphrase already protects at least one credential, so the value
+  // typed below must match it (not just the first one saved this session).
+  const masterSet = keys.some((key) => key.has_secret)
+
+  /**
+   * Check the typed passphrase against the master passphrase in use and flag a
+   * mismatch. When the passphrase is still known in memory the check is local;
+   * after a reload it is verified against the server's stored check blob.
+   */
+  const validateRegPassphrase = async () => {
+    if (!regPassphrase) {
+      setPassMismatch(false)
+      return
+    }
+    if (savedPassphrase !== null) {
+      setPassMismatch(regPassphrase !== savedPassphrase)
+      return
+    }
+    if (!masterSet) {
+      // Nothing sealed yet: the first passphrase becomes the master passphrase.
+      setPassMismatch(false)
+      return
+    }
+    try {
+      const { argon2_salt } = await api.argon2Salt(token)
+      const k_user = await deriveKUser(regPassphrase, argon2_salt)
+      const { ok } = await api.verifyPassphrase(token, k_user)
+      setPassMismatch(!ok)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized()
+        return
+      }
+      // On any other error leave it to Save, which re-checks the passphrase.
+      setPassMismatch(false)
+    }
+  }
 
   const runChange = async () => {
     if (!change.current || !change.next) return
@@ -135,6 +178,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
       setRowPasswords({})
       setRowTests({})
       setSavedPassphrase(null)
+      setPassMismatch(false)
       setNotice({
         ok: true,
         text: `Cleared ${result.cleared} credential(s). Set a new passphrase and re-register them below.`,
@@ -198,7 +242,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
     // A single master passphrase must encrypt every credential: reject a
     // passphrase that differs from the one already used in this reset.
     if (savedPassphrase !== null && regPassphrase !== savedPassphrase) {
-      setError(PASSPHRASE_MISMATCH)
+      setPassMismatch(true)
       return
     }
     setBusy(true)
@@ -209,9 +253,10 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
       const k_user = await deriveKUser(regPassphrase, argon2_salt)
       const { ok } = await api.verifyPassphrase(token, k_user)
       if (!ok) {
-        setError(PASSPHRASE_MISMATCH)
+        setPassMismatch(true)
         return
       }
+      setPassMismatch(false)
       await api.updateUser(token, key.user_id, { password, k_user })
       if (savedPassphrase === null) setSavedPassphrase(regPassphrase)
       setRowPasswords((prev) => {
@@ -291,10 +336,9 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
         <label className="field">
           <span>Current passphrase</span>
           <div className="password-wrap">
-            <input
+            <SecretInput
               type={showChange ? 'text' : 'password'}
               value={change.current}
-              autoComplete="off"
               placeholder="Current master passphrase"
               onChange={(e) => setChange({ ...change, current: e.target.value })}
             />
@@ -303,10 +347,9 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
         <label className="field">
           <span>New passphrase</span>
           <div className="password-wrap">
-            <input
+            <SecretInput
               type={showChange ? 'text' : 'password'}
               value={change.next}
-              autoComplete="new-password"
               placeholder="New master passphrase"
               onChange={(e) => setChange({ ...change, next: e.target.value })}
             />
@@ -315,10 +358,9 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
         <label className="field">
           <span>Confirm new passphrase</span>
           <div className="password-wrap">
-            <input
+            <SecretInput
               type={showChange ? 'text' : 'password'}
               value={change.confirm}
-              autoComplete="new-password"
               placeholder="Repeat new passphrase"
               onChange={(e) => setChange({ ...change, confirm: e.target.value })}
             />
@@ -382,12 +424,20 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
               <span className="left-icon">
                 <Key width={14} height={14} />
               </span>
-              <input
+              <SecretInput
                 type={showRegPass ? 'text' : 'password'}
                 value={regPassphrase}
-                autoComplete="new-password"
                 placeholder="Client-side encryption passphrase"
-                onChange={(e) => setRegPassphrase(e.target.value)}
+                onChange={(e) => {
+                  const value = e.target.value
+                  setRegPassphrase(value)
+                  // Immediate feedback when the passphrase is known in memory;
+                  // otherwise re-validate on blur (against the stored blob).
+                  setPassMismatch(
+                    savedPassphrase !== null && value !== savedPassphrase,
+                  )
+                }}
+                onBlur={() => void validateRegPassphrase()}
               />
               <button
                 type="button"
@@ -404,6 +454,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
               </button>
             </div>
           </label>
+          {passMismatch && <p className="error small">{PASSPHRASE_MISMATCH}</p>}
           {loading ? (
             <p className="muted">Loading…</p>
           ) : (
@@ -437,10 +488,9 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
                     </td>
                     <td>
                       <div className="password-wrap">
-                        <input
+                        <SecretInput
                           type={showRowPass[key.user_id] ? 'text' : 'password'}
                           value={rowPasswords[key.user_id] ?? ''}
-                          autoComplete="new-password"
                           placeholder="Re-enter credential value"
                           onChange={(e) => {
                             const value = e.target.value
@@ -476,15 +526,19 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
                         </button>
                       </div>
                       {rowTests[key.user_id] && (
-                        <p
-                          className={
-                            rowTests[key.user_id].ok ? 'muted small' : 'error small'
-                          }
-                        >
-                          {rowTests[key.user_id].ok
-                            ? 'Connection test passed.'
-                            : `Connection test failed: ${rowTests[key.user_id].message}`}
-                        </p>
+                        <div className="row-test">
+                          {rowTests[key.user_id].ok ? (
+                            <span className="pill ok">
+                              <ShieldCheck width={13} height={13} /> Connection
+                              test passed
+                            </span>
+                          ) : (
+                            <span className="pill error">
+                              <AlertTriangle width={13} height={13} /> Connection
+                              test failed: {rowTests[key.user_id].message}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="right nowrap">
@@ -500,6 +554,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
                         disabled={
                           busy ||
                           !regPassphrase ||
+                          passMismatch ||
                           !(rowPasswords[key.user_id] ?? '') ||
                           !rowTests[key.user_id]?.ok
                         }

@@ -11,6 +11,7 @@ import {
 import { UserPanel } from '../components/UserPanel'
 import { UnlockPanel } from '../components/UnlockPanel'
 import { PassphrasePanel } from '../components/PassphrasePanel'
+import { SecretInput } from '../components/SecretInput'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
 import {
@@ -450,11 +451,10 @@ export function ConnectionsPage() {
                             <span className="left-icon">
                               <Key width={14} height={14} />
                             </span>
-                            <input
+                            <SecretInput
                               type="password"
                               value={testPassphrase}
                               autoFocus
-                              autoComplete="off"
                               placeholder="Client-side encryption passphrase"
                               onChange={(e) =>
                                 setTestPassphrase(e.target.value)

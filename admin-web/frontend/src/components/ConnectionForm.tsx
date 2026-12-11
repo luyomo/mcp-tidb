@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { Connection, ConnectionTestResult } from '../types'
 import { Database, Eye, EyeOff, Key, Save, Trash } from './icons'
+import { SecretInput } from './SecretInput'
 
 export interface ConnectionFormState {
   db_name: string
@@ -73,13 +74,12 @@ function PasswordField({
     <label className="field">
       <span>{label}</span>
       <div className="password-wrap">
-        <input
+        <SecretInput
           type={show ? 'text' : 'password'}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           required={required}
-          autoComplete="new-password"
         />
         <button
           type="button"
@@ -216,13 +216,12 @@ export function ConnectionForm({
                 <span className="left-icon">
                   <Key width={14} height={14} />
                 </span>
-                <input
+                <SecretInput
                   type="password"
                   value={value.passphrase}
                   onChange={(e) => set('passphrase', e.target.value)}
                   placeholder="Client-side encryption passphrase"
                   required
-                  autoComplete="new-password"
                 />
               </div>
             </label>
@@ -236,13 +235,12 @@ export function ConnectionForm({
             </label>
             <label className="field full">
               <span>Confirm passphrase</span>
-              <input
+              <SecretInput
                 type="password"
                 value={value.passphraseConfirm}
                 onChange={(e) => set('passphraseConfirm', e.target.value)}
                 placeholder="Re-enter master passphrase"
                 required
-                autoComplete="new-password"
               />
             </label>
             {passphraseMismatch && (

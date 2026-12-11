@@ -120,6 +120,18 @@ a {
   color: var(--ok);
 }
 
+.pill.error {
+  border-color: rgba(239, 68, 68, 0.4);
+  background: var(--danger-soft);
+  color: var(--danger);
+  white-space: normal;
+  text-align: left;
+}
+
+.row-test {
+  margin-top: 6px;
+}
+
 .spacer {
   flex: 1;
 }

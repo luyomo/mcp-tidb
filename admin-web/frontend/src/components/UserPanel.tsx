@@ -3,6 +3,7 @@ import { api, ApiError } from '../api/client'
 import { useMfaVerified } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { ConnectionUser } from '../types'
+import { SecretInput } from './SecretInput'
 import {
   AlertTriangle,
   Copy,
@@ -263,7 +264,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                           <label className="field">
                             <span>Database password</span>
                             <div className="password-wrap">
-                              <input
+                              <SecretInput
                                 type="password"
                                 value={editForm.password}
                                 onChange={(event) =>
@@ -273,13 +274,12 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                                   })
                                 }
                                 required
-                                autoComplete="new-password"
                               />
                             </div>
                           </label>
                           <label className="field">
                             <span>Master passphrase</span>
-                            <input
+                            <SecretInput
                               type="password"
                               value={editForm.passphrase}
                               onChange={(event) =>
@@ -289,12 +289,11 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                                 })
                               }
                               required
-                              autoComplete="new-password"
                             />
                           </label>
                           <label className="field">
                             <span>Confirm passphrase</span>
-                            <input
+                            <SecretInput
                               type="password"
                               value={editForm.passphraseConfirm}
                               onChange={(event) =>
@@ -304,7 +303,6 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                                 })
                               }
                               required
-                              autoComplete="new-password"
                             />
                           </label>
                           <label className="field full">
@@ -380,12 +378,11 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
         <label className="field">
           <span>Password</span>
           <div className="password-wrap">
-            <input
+            <SecretInput
               type={showAddPw ? 'text' : 'password'}
               placeholder="Database user password"
               value={form.password}
               onChange={(e) => setForm({ ...form, password: e.target.value })}
-              autoComplete="new-password"
             />
             <button
               type="button"
@@ -408,12 +405,11 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
             <span className="left-icon">
               <Key width={14} height={14} />
             </span>
-            <input
+            <SecretInput
               type={showAddPass ? 'text' : 'password'}
               placeholder="Client-side encryption passphrase"
               value={form.passphrase}
               onChange={(e) => setForm({ ...form, passphrase: e.target.value })}
-              autoComplete="new-password"
             />
             <button
               type="button"

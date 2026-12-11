@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../api/client'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
+import { SecretInput } from './SecretInput'
 import {
   AlertTriangle,
   Database,
@@ -24,12 +25,14 @@ interface Notice {
   text: string
 }
 
-/** Unlock TTL choices; `forever` maps to `0` seconds (never auto-lock). */
+/** Unlock TTL choices; `forever` maps to `0` seconds (no time-based auto-lock,
+ * i.e. the key is kept until the MCP server restarts, which drops all cached
+ * keys). */
 const TTL_OPTIONS: { value: string; label: string }[] = [
   { value: '300', label: '5 minutes' },
   { value: '3600', label: '1 hour' },
   { value: '86400', label: '1 day' },
-  { value: 'forever', label: 'Forever' },
+  { value: 'forever', label: 'Until service restart' },
 ]
 
 type TtlValue = '300' | '3600' | '86400' | 'forever'
@@ -286,10 +289,9 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
             <span className="left-icon">
               <Key width={14} height={14} />
             </span>
-            <input
+            <SecretInput
               type={showPass ? 'text' : 'password'}
               value={passphrase}
-              autoComplete="off"
               placeholder="Client-side encryption passphrase"
               onChange={(e) => setPassphrase(e.target.value)}
               onKeyDown={(e) => {
