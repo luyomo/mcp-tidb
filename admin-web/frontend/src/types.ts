@@ -113,3 +113,14 @@ export interface PassphraseResetResult {
   ok: boolean
   cleared: number
 }
+
+/** One turn from the read-only chat assistant (Deep Chat's `{role, text}`). */
+export interface ChatMessage {
+  role: string
+  text: string
+}
+
+/** The assistant's reply (Deep Chat's `{text}` response format). */
+export interface ChatResponse {
+  text: string
+}

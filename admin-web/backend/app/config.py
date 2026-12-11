@@ -64,6 +64,17 @@ class Settings:
     require_mfa: bool = True
     #: Accepted ``amr`` values (authentication method references), e.g. ``otp``.
     mfa_amr: list[str] = field(default_factory=lambda: ["otp"])
+    #: Optional natural-language admin assistant (read-only). Disabled unless
+    #: both ``chat_model`` and ``chat_api_key`` are set. Any OpenAI-compatible
+    #: ``/chat/completions`` endpoint works via ``chat_base_url``.
+    chat_model: str | None = None
+    chat_api_key: str | None = None
+    chat_base_url: str = "https://api.openai.com/v1"
+
+    @property
+    def chat_enabled(self) -> bool:
+        """Whether the chat assistant is configured."""
+        return bool(self.chat_model and self.chat_api_key)
 
 
 def load_settings() -> Settings:
@@ -81,4 +92,9 @@ def load_settings() -> Settings:
         port=int(os.getenv("MCP_ADMIN_PORT", "8000")),
         require_mfa=bool_env(os.getenv("MCP_ADMIN_REQUIRE_MFA"), True),
         mfa_amr=csv(os.getenv("MCP_ADMIN_MFA_AMR")) or ["otp"],
+        chat_model=os.getenv("MCP_ADMIN_CHAT_MODEL") or None,
+        chat_api_key=os.getenv("MCP_ADMIN_CHAT_API_KEY") or None,
+        chat_base_url=os.getenv(
+            "MCP_ADMIN_CHAT_BASE_URL", "https://api.openai.com/v1"
+        ),
     )

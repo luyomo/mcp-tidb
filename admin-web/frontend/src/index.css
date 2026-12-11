@@ -725,6 +725,24 @@ input[type="checkbox"] {
   font-size: 15px;
 }
 
+.chat-panel {
+  margin-bottom: 20px;
+}
+
+.chat-host {
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+/* Deep Chat's `:host` is `display: table-cell`, so a percentage height would
+   collapse to the content height and disable the internal message scroller.
+   Give the element a concrete height instead. */
+.chat-host deep-chat {
+  display: block;
+  width: 100%;
+  height: 460px;
+}
+
 .checkbox-cell {
   width: 34px;
   text-align: center;

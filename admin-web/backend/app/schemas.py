@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConnectionBase(BaseModel):
@@ -198,3 +198,30 @@ class PassphraseResetResult(BaseModel):
 
 class IdentityOut(BaseModel):
     sub: str
+
+
+# -- read-only chat assistant -------------------------------------------------
+
+
+class ChatMessage(BaseModel):
+    """One message from the Deep Chat widget (``{role, text}``).
+
+    Extra fields (e.g. ``html``) are ignored; the assistant role is ``ai``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    role: str = "user"
+    text: str | None = None
+
+
+class ChatRequest(BaseModel):
+    """The conversation so far, as sent by Deep Chat."""
+
+    messages: list[ChatMessage] = Field(default_factory=list)
+
+
+class ChatResponse(BaseModel):
+    """The assistant's reply, in Deep Chat's ``{text}`` response format."""
+
+    text: str

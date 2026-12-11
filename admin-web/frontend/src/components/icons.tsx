@@ -157,3 +157,9 @@ export const Unlock = (props: IconProps) => (
     <path d="M7 11V7a5 5 0 0 1 9.9-1" />
   </svg>
 )
+
+export const MessageCircle = (props: IconProps) => (
+  <svg {...base(props)}>
+    <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+  </svg>
+)

@@ -1,4 +1,6 @@
 import type {
+  ChatMessage,
+  ChatResponse,
   Connection,
   ConnectionCreatePayload,
   ConnectionPayload,
@@ -170,5 +172,11 @@ export const api = {
   resetPassphrase: (token: string) =>
     request<PassphraseResetResult>(token, '/api/passphrase/reset', {
       method: 'POST',
+    }),
+
+  chat: (token: string, messages: ChatMessage[]) =>
+    request<ChatResponse>(token, '/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({ messages }),
     }),
 }

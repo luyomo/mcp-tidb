@@ -11,6 +11,7 @@ import {
 import { UserPanel } from '../components/UserPanel'
 import { UnlockPanel } from '../components/UnlockPanel'
 import { PassphrasePanel } from '../components/PassphrasePanel'
+import { ChatPanel } from '../components/ChatPanel'
 import { SecretInput } from '../components/SecretInput'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
@@ -20,6 +21,7 @@ import {
   Key,
   Lock,
   LogOut,
+  MessageCircle,
   Refresh,
   Plus,
   Search,
@@ -58,6 +60,7 @@ export function ConnectionsPage() {
   const [copied, setCopied] = useState(false)
   const [unlockOpen, setUnlockOpen] = useState(false)
   const [passphraseOpen, setPassphraseOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(false)
 
   const onUnauthorized = useCallback(() => {
     void signinRedirect()
@@ -282,6 +285,12 @@ export function ConnectionsPage() {
         <span className="pill">Zero-Trust Control Plane</span>
         <div className="spacer" />
         <button
+          onClick={() => setChatOpen((v) => !v)}
+          title="Ask about your connections and keys (read-only)"
+        >
+          <MessageCircle width={15} height={15} /> Ask
+        </button>
+        <button
           onClick={() => setUnlockOpen((v) => !v)}
           title="View keys and manage their unlock state on the MCP server"
         >
@@ -318,6 +327,10 @@ export function ConnectionsPage() {
 
       {unlockOpen && (
         <UnlockPanel token={token} onUnauthorized={onUnauthorized} />
+      )}
+
+      {chatOpen && (
+        <ChatPanel token={token} onUnauthorized={onUnauthorized} />
       )}
 
       {passphraseOpen && (
