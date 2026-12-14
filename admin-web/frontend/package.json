@@ -10,7 +10,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@ag-ui/client": "^1.0.5",
     "@assistant-ui/react": "^0.15.40",
+    "@assistant-ui/react-ag-ui": "^0.1.15",
     "hash-wasm": "^4.13.0",
     "oidc-client-ts": "^3.5.0",
     "react": "^19.3.1",

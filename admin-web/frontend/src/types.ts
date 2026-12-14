@@ -119,14 +119,3 @@ export interface PassphraseResetResult {
   ok: boolean
   cleared: number
 }
-
-/** One turn from the read-only chat assistant: `{role, text}`. */
-export interface ChatMessage {
-  role: string
-  text: string
-}
-
-/** The assistant's reply: `{text}`. */
-export interface ChatResponse {
-  text: string
-}

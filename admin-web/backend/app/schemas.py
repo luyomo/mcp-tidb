@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -204,29 +206,22 @@ class IdentityOut(BaseModel):
     sub: str
 
 
-# -- read-only chat assistant -------------------------------------------------
+# -- AG-UI chat assistant -----------------------------------------------------
 
 
-class ChatMessage(BaseModel):
-    """One message from the chat client (``{role, text}``).
+class AgUiRunInput(BaseModel):
+    """One AG-UI run request (``RunAgentInput``).
 
-    Extra fields (e.g. ``html``) are ignored; the assistant role is
-    ``assistant`` (``ai`` is accepted as an alias).
+    Only the fields the assistant reads are modelled; the rest of the envelope
+    is ignored so future protocol additions do not break the endpoint.
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    role: str = "user"
-    text: str | None = None
-
-
-class ChatRequest(BaseModel):
-    """The conversation so far, as sent by the chat client."""
-
-    messages: list[ChatMessage] = Field(default_factory=list)
-
-
-class ChatResponse(BaseModel):
-    """The assistant's reply, in the client's ``{text}`` response format."""
-
-    text: str
+    threadId: str = ""
+    runId: str = ""
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    state: Any = None
+    forwardedProps: Any = None
+    resume: list[dict[str, Any]] | None = None
