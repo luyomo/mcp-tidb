@@ -347,6 +347,119 @@ class AdminService:
         self._owned_user(sub, user_id)
         self._meta.delete_connection_user(user_id)
 
+    # -- API keys (generic typed credential pattern) -------------------------
+
+    def _owned_api_key(self, sub: str, api_key_id: int) -> dict[str, Any]:
+        row = self._meta.get_api_key(api_key_id)
+        if row is None:
+            raise NotFoundError(f"No API key with id={api_key_id}")
+        if row["sub"] != sub:
+            raise ForbiddenError("API key belongs to another user")
+        return row
+
+    @staticmethod
+    def _api_key_out(row: dict[str, Any]) -> dict[str, Any]:
+        """Shape an API-key row for the API (metadata only, no envelope)."""
+        return {
+            "id": int(row["id"]),
+            "sub": row["sub"],
+            "name": row["name"],
+            "kind": row["kind"],
+            "key_id": row["key_id"] or "",
+            "description": row["description"] or "",
+            "has_secret": bool(row["has_secret"]),
+        }
+
+    def list_api_keys(
+        self, sub: str, *, include_pending: bool = False
+    ) -> list[dict[str, Any]]:
+        """List the caller's API keys (secrets omitted)."""
+        return self._meta.list_api_keys(sub, include_pending=include_pending)
+
+    def get_api_key(self, sub: str, api_key_id: int) -> dict[str, Any]:
+        return self._api_key_out(self._owned_api_key(sub, api_key_id))
+
+    def create_api_key(
+        self,
+        sub: str,
+        *,
+        name: str,
+        kind: str,
+        key_id: str,
+        description: str,
+        secret: str,
+        k_user: bytes,
+    ) -> dict[str, Any]:
+        # Unlike a database credential there is no live connection to test, so
+        # the key is sealed and stored as-is.
+        api_key_id = self._meta.insert_api_key_v2(
+            sub=sub,
+            name=name,
+            kind=kind,
+            key_id=key_id,
+            secret=secret,
+            k_user=k_user,
+            description=description,
+        )
+        row = self._meta.get_api_key(api_key_id)
+        assert row is not None
+        return self._api_key_out(row)
+
+    def update_api_key(
+        self,
+        sub: str,
+        api_key_id: int,
+        *,
+        name: str | None,
+        kind: str | None,
+        key_id: str | None,
+        description: str | None,
+        secret: str | None,
+        k_user: bytes | None,
+    ) -> dict[str, Any]:
+        row = self._owned_api_key(sub, api_key_id)
+        new_name = name if name is not None else row["name"]
+        new_kind = kind if kind is not None else row["kind"]
+        new_key_id = key_id if key_id is not None else (row["key_id"] or "")
+        new_description = (
+            description if description is not None else (row["description"] or "")
+        )
+        if secret:
+            if k_user is None:
+                raise ForbiddenError(
+                    "A master passphrase is required to update a sealed secret"
+                )
+            self._meta.update_api_key_v2(
+                api_key_id,
+                name=new_name,
+                kind=new_kind,
+                key_id=new_key_id,
+                secret=secret,
+                k_user=k_user,
+                description=new_description,
+            )
+        else:
+            # `kind` is bound into the envelope's AAD, so changing it would make
+            # the stored secret undecryptable; a metadata-only update must leave
+            # it alone.
+            if new_kind != row["kind"]:
+                raise ForbiddenError(
+                    "Changing the key kind requires re-entering the secret"
+                )
+            self._meta.update_api_key_meta(
+                api_key_id,
+                name=new_name,
+                key_id=new_key_id,
+                description=new_description,
+            )
+        updated = self._meta.get_api_key(api_key_id)
+        assert updated is not None
+        return self._api_key_out(updated)
+
+    def delete_api_key(self, sub: str, api_key_id: int) -> None:
+        self._owned_api_key(sub, api_key_id)
+        self._meta.delete_api_key(api_key_id)
+
     # -- master passphrase reset ---------------------------------------------
 
     def change_passphrase(
@@ -376,6 +489,18 @@ class AdminService:
                 password=target.password,
                 k_user=new_k_user,
                 description=row["description"] or "",
+            )
+            count += 1
+        for key_row in self._meta.list_api_key_envelopes(sub):
+            secret = self._meta.open_api_key_secret(key_row, old_k_user)
+            self._meta.update_api_key_v2(
+                int(key_row["id"]),
+                name=key_row["name"],
+                kind=key_row["kind"],
+                key_id=key_row["key_id"] or "",
+                secret=secret,
+                k_user=new_k_user,
+                description=key_row["description"] or "",
             )
             count += 1
         self._meta.overwrite_k_user_check(sub, new_k_user)

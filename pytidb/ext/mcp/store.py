@@ -27,6 +27,8 @@ from pytidb.ext.mcp.crypto import (
     SALT_LEN,
     SealedCredential,
     ServerKeyring,
+    build_apikey_inner_aad,
+    build_apikey_outer_aad,
     build_inner_aad,
     build_outer_aad,
     derive_inner_key,
@@ -825,16 +827,256 @@ class MetaStore:
                 raise_error=True,
             )
 
+    # API keys (generic typed credential pattern) ----------------------------
+    #
+    # An API key is a second credential *type*: a single sealed secret plus
+    # free-form metadata (`name` / `kind` / `key_id` / `description`).  It reuses
+    # the same two-layer envelope as a database credential but with its own AAD
+    # namespace (see `crypto.build_apikey_*`), so the two types can never be
+    # opened for each other.
+
+    def list_api_keys(self, sub: str, *, include_pending: bool = False) -> list[dict]:
+        """List ``sub``'s API keys (secret omitted), oldest first.
+
+        ``has_secret`` reports whether each row still holds a sealed key; rows
+        cleared by a forgotten-passphrase reset (``has_secret`` = ``False``) are
+        excluded unless ``include_pending`` is set.
+        """
+        where = "sub = :sub"
+        if not include_pending:
+            where += " AND ciphertext IS NOT NULL"
+        return self._client.query(
+            "SELECT id, sub, name, kind, key_id, description, "
+            "       ciphertext IS NOT NULL AS has_secret "
+            f"FROM api_keys WHERE {where} ORDER BY id",
+            {"sub": sub},
+        ).to_list()
+
+    def get_api_key(self, api_key_id: int) -> Optional[dict]:
+        """Return a full API-key row (metadata + envelope) by id, or ``None``."""
+        rows = self._client.query(
+            "SELECT id, sub, name, kind, key_id, description, "
+            "       cred_key_version, hkdf_salt, aes_nonce, ciphertext, "
+            "       ciphertext IS NOT NULL AS has_secret "
+            "FROM api_keys WHERE id = :id",
+            {"id": api_key_id},
+        ).to_list()
+        return rows[0] if rows else None
+
+    def list_api_key_envelopes(self, sub: str) -> list[dict]:
+        """List ``sub``'s API-key rows that hold a sealed secret.
+
+        Used by the re-encrypt / rotation flows, which need the envelope plus
+        the context fields to rebuild the AAD.
+        """
+        return self._client.query(
+            "SELECT id, sub, name, kind, key_id, description, "
+            "       cred_key_version, hkdf_salt, aes_nonce, ciphertext "
+            "FROM api_keys WHERE sub = :sub AND ciphertext IS NOT NULL ORDER BY id",
+            {"sub": sub},
+        ).to_list()
+
+    def open_api_key_secret(self, row: dict, k_user: bytes) -> str:
+        """Open a two-layer API-key row with an explicit ``k_user``."""
+        sealed = SealedCredential(
+            key_version=int(row["cred_key_version"]),
+            hkdf_salt=bytes(row["hkdf_salt"]),
+            aes_nonce=bytes(row["aes_nonce"]),
+            ciphertext=bytes(row["ciphertext"]),
+        )
+        return open_two_layer(
+            sealed,
+            k_user=k_user,
+            keyring=self._keyring,
+            inner_aad=self._apikey_inner_aad(row),
+            outer_aad=self._apikey_outer_aad(row),
+        ).decode("utf-8")
+
+    @staticmethod
+    def _apikey_inner_aad(row: dict) -> bytes:
+        """Rebuild the inner-layer AAD of an API-key row."""
+        return build_apikey_inner_aad(
+            sub=row["sub"], cred_id=int(row["id"]), kind=row["kind"]
+        )
+
+    @staticmethod
+    def _apikey_outer_aad(row: dict, key_version: object = None) -> bytes:
+        """Rebuild the outer-layer AAD of an API-key row.
+
+        ``key_version`` defaults to the row's stored version; pass an explicit
+        value to build the AAD for a *target* ``K_server`` version (rotation).
+        """
+        return build_apikey_outer_aad(
+            sub=row["sub"],
+            cred_id=int(row["id"]),
+            key_version=(
+                row["cred_key_version"] if key_version is None else key_version
+            ),
+            kind=row["kind"],
+        )
+
+    def insert_api_key_v2(
+        self,
+        *,
+        sub: str,
+        name: str,
+        kind: str,
+        secret: str,
+        k_user: bytes,
+        key_id: str = "",
+        description: str = "",
+        key_version: Optional[int] = None,
+    ) -> int:
+        """Insert a generic API key sealed with the two-layer envelope.
+
+        The envelope binds the row id in its AAD, so the row is inserted first
+        and its ciphertext written in a second statement in the same
+        transaction.
+        """
+        version = self._keyring.active_version if key_version is None else key_version
+        key_id = key_id or ""
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO api_keys "
+                "(sub, name, kind, key_id, description, cred_key_version, "
+                " ciphertext) "
+                "VALUES (:sub, :name, :kind, :key_id, :description, :version, "
+                ":empty)",
+                {
+                    "sub": sub,
+                    "name": name,
+                    "kind": kind,
+                    "key_id": key_id,
+                    "description": description,
+                    "version": version,
+                    "empty": b"",
+                },
+                raise_error=True,
+            )
+            api_key_id = int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
+            sealed = seal_two_layer(
+                plaintext=secret.encode("utf-8"),
+                k_user=k_user,
+                keyring=self._keyring,
+                inner_aad=build_apikey_inner_aad(
+                    sub=sub, cred_id=api_key_id, kind=kind
+                ),
+                outer_aad=build_apikey_outer_aad(
+                    sub=sub, cred_id=api_key_id, key_version=version, kind=kind
+                ),
+                key_version=version,
+            )
+            self._client.execute(
+                "UPDATE api_keys SET hkdf_salt = :s, aes_nonce = :n, "
+                "ciphertext = :c WHERE id = :id",
+                {
+                    "s": sealed.hkdf_salt,
+                    "n": sealed.aes_nonce,
+                    "c": sealed.ciphertext,
+                    "id": api_key_id,
+                },
+                raise_error=True,
+            )
+            return api_key_id
+
+    def update_api_key_v2(
+        self,
+        api_key_id: int,
+        *,
+        name: str,
+        kind: str,
+        secret: str,
+        k_user: bytes,
+        key_id: str = "",
+        description: str = "",
+        key_version: Optional[int] = None,
+    ) -> None:
+        """Re-seal an existing API key with a fresh two-layer envelope."""
+        row = self.get_api_key(api_key_id)
+        if row is None:
+            raise ValueError(f"No API key with id {api_key_id}")
+        sub = row["sub"]
+        version = self._keyring.active_version if key_version is None else key_version
+        key_id = key_id or ""
+        sealed = seal_two_layer(
+            plaintext=secret.encode("utf-8"),
+            k_user=k_user,
+            keyring=self._keyring,
+            inner_aad=build_apikey_inner_aad(sub=sub, cred_id=api_key_id, kind=kind),
+            outer_aad=build_apikey_outer_aad(
+                sub=sub, cred_id=api_key_id, key_version=version, kind=kind
+            ),
+            key_version=version,
+        )
+        with self._client.session():
+            self._client.execute(
+                "UPDATE api_keys SET name = :name, kind = :kind, "
+                "key_id = :key_id, description = :description, "
+                "cred_key_version = :version, hkdf_salt = :s, aes_nonce = :n, "
+                "ciphertext = :c WHERE id = :id",
+                {
+                    "id": api_key_id,
+                    "name": name,
+                    "kind": kind,
+                    "key_id": key_id,
+                    "description": description,
+                    "version": version,
+                    "s": sealed.hkdf_salt,
+                    "n": sealed.aes_nonce,
+                    "c": sealed.ciphertext,
+                },
+                raise_error=True,
+            )
+
+    def update_api_key_meta(
+        self,
+        api_key_id: int,
+        *,
+        name: str,
+        key_id: str = "",
+        description: str = "",
+    ) -> None:
+        """Update an API key's editable metadata (the sealed secret is unchanged).
+
+        Only non-AAD fields are touched, so the envelope stays valid without
+        re-sealing; ``kind`` is AAD-bound and is not updated here.
+        """
+        with self._client.session():
+            self._client.execute(
+                "UPDATE api_keys SET name = :name, key_id = :key_id, "
+                "description = :description WHERE id = :id",
+                {
+                    "id": api_key_id,
+                    "name": name,
+                    "key_id": key_id or "",
+                    "description": description,
+                },
+                raise_error=True,
+            )
+
+    def delete_api_key(self, api_key_id: int) -> None:
+        """Delete an API key row."""
+        with self._client.session():
+            self._client.execute(
+                "DELETE FROM api_keys WHERE id = :id",
+                {"id": api_key_id},
+                raise_error=True,
+            )
+
     def clear_owned_envelopes(self, sub: str) -> int:
         """NULL out every sealed credential envelope owned by ``sub``.
 
-        Connection profiles and user names are kept so the owner can re-register
-        each credential (one by one) after a forgotten passphrase.  Returns how
-        many rows still held a sealed password, i.e. were cleared.
+        Covers both credential types -- database users and API keys.  Metadata
+        (connection profiles, user names, key names) is kept so the owner can
+        re-register each credential (one by one) after a forgotten passphrase.
+        Returns how many rows still held a sealed secret, i.e. were cleared.
         """
         rows = self._client.query(
-            "SELECT COUNT(*) AS n FROM connection_users u JOIN connections c "
-            "ON u.pt_id = c.id WHERE c.sub = :sub AND u.ciphertext IS NOT NULL",
+            "SELECT "
+            "  (SELECT COUNT(*) FROM connection_users u JOIN connections c "
+            "   ON u.pt_id = c.id WHERE c.sub = :sub AND u.ciphertext IS NOT NULL) "
+            "  + (SELECT COUNT(*) FROM api_keys "
+            "     WHERE sub = :sub AND ciphertext IS NOT NULL) AS n",
             {"sub": sub},
         ).to_list()
         cleared = int(rows[0]["n"]) if rows else 0
@@ -844,6 +1086,12 @@ class MetaStore:
                 "SET u.cred_key_version = NULL, u.hkdf_salt = NULL, "
                 "    u.aes_nonce = NULL, u.ciphertext = NULL "
                 "WHERE c.sub = :sub",
+                {"sub": sub},
+                raise_error=True,
+            )
+            self._client.execute(
+                "UPDATE api_keys SET cred_key_version = NULL, hkdf_salt = NULL, "
+                "aes_nonce = NULL, ciphertext = NULL WHERE sub = :sub",
                 {"sub": sub},
                 raise_error=True,
             )
@@ -965,14 +1213,29 @@ class MetaStore:
             params,
         ).to_list()
 
+    def _api_key_rows_for_rewrap(self, sub: Optional[str] = None) -> list[dict]:
+        """Return sealed API-key rows (context + envelope) for rotation."""
+        where = "ciphertext IS NOT NULL"
+        params: dict[str, object] = {}
+        if sub is not None:
+            where += " AND sub = :sub"
+            params["sub"] = sub
+        return self._client.query(
+            "SELECT id, sub, kind, cred_key_version, hkdf_salt, aes_nonce, "
+            "       ciphertext "
+            f"FROM api_keys WHERE {where}",
+            params,
+        ).to_list()
+
     def rewrap_all(self, *, to_version: int, sub: Optional[str] = None) -> int:
         """Re-wrap every row's outer layer under ``to_version``.
 
         This is the passphrase-free ``K_server`` rotation: only ``C_outer`` is
         rewritten (old version -> ``to_version``); ``C_inner`` and its salt are
         carried over untouched.  Both versions must be present in the keyring
-        (``K_SERVER_V<old>`` and ``K_SERVER_V<to_version>``).  Returns the number
-        of rows re-wrapped; already-current rows are skipped.
+        (``K_SERVER_V<old>`` and ``K_SERVER_V<to_version>``).  Covers every
+        credential type (database users and API keys).  Returns the number of
+        rows re-wrapped; already-current rows are skipped.
         """
         count = 0
         for row in self._joined_credential_rows(sub):
@@ -998,6 +1261,36 @@ class MetaStore:
                     "aes_nonce = :n, ciphertext = :c WHERE id = :id",
                     {
                         "id": int(row["user_id"]),
+                        "v": re_sealed.key_version,
+                        "n": re_sealed.aes_nonce,
+                        "c": re_sealed.ciphertext,
+                    },
+                    raise_error=True,
+                )
+            count += 1
+        for row in self._api_key_rows_for_rewrap(sub):
+            from_version = int(row["cred_key_version"])
+            if from_version == int(to_version):
+                continue
+            sealed = SealedCredential(
+                key_version=from_version,
+                hkdf_salt=bytes(row["hkdf_salt"]),
+                aes_nonce=bytes(row["aes_nonce"]),
+                ciphertext=bytes(row["ciphertext"]),
+            )
+            re_sealed = rewrap_outer(
+                sealed,
+                keyring=self._keyring,
+                to_version=to_version,
+                outer_aad_from=self._apikey_outer_aad(row, from_version),
+                outer_aad_to=self._apikey_outer_aad(row, to_version),
+            )
+            with self._client.session():
+                self._client.execute(
+                    "UPDATE api_keys SET cred_key_version = :v, "
+                    "aes_nonce = :n, ciphertext = :c WHERE id = :id",
+                    {
+                        "id": int(row["id"]),
                         "v": re_sealed.key_version,
                         "n": re_sealed.aes_nonce,
                         "c": re_sealed.ciphertext,

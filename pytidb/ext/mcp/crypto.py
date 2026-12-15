@@ -47,6 +47,15 @@ INNER_INFO_PREFIX = b"db-cred-inner-v1"
 INNER_AAD_SCHEME = b"db-cred-aad-inner-v1"
 OUTER_AAD_SCHEME = b"db-cred-aad-outer-v1"
 
+#: Canonical AAD prefixes for a generic API-key credential.  An API key carries
+#: no endpoint/port/database context; its AAD binds the owner, the row id and
+#: the key's ``kind`` instead.  ``name``/``key_id``/``description`` stay freely
+#: editable metadata because they are not bound.  The distinct scheme prefix is
+#: what keeps an API-key envelope from ever being opened as a database
+#: credential, and vice versa.
+APIKEY_INNER_AAD_SCHEME = b"apikey-aad-inner-v1"
+APIKEY_OUTER_AAD_SCHEME = b"apikey-aad-outer-v1"
+
 #: Environment variables holding the versioned server keys and the active one.
 SERVER_KEY_ENV_PREFIX = "K_SERVER_V"
 ACTIVE_VERSION_ENV = "ACTIVE_SERVER_KEY_VERSION"
@@ -225,6 +234,39 @@ def build_outer_aad(
     return OUTER_AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
 
 
+def build_apikey_inner_aad(
+    *,
+    sub: str,
+    cred_id: object,
+    kind: str,
+) -> bytes:
+    """Build the AAD of the **inner** (user-bound) layer of an API key.
+
+    Binds the owner, the row id and the key's ``kind`` -- but *not*
+    ``key_version`` (so the inner layer survives a ``K_server`` rotation) and
+    not ``name``/``key_id``/``description`` (so those stay editable without
+    re-sealing the secret).
+    """
+    fields = (sub, cred_id, kind)
+    return APIKEY_INNER_AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
+
+
+def build_apikey_outer_aad(
+    *,
+    sub: str,
+    cred_id: object,
+    key_version: object,
+    kind: str,
+) -> bytes:
+    """Build the AAD of the **outer** (server-key) layer of an API key.
+
+    Binds ``key_version`` (so a wrap cannot be replayed under a different
+    ``K_server`` version) plus the owner / row id / ``kind``.
+    """
+    fields = (sub, cred_id, key_version, kind)
+    return APIKEY_OUTER_AAD_SCHEME + b"".join(_length_prefixed(f) for f in fields)
+
+
 @dataclass(frozen=True)
 class SealedCredential:
     """A sealed two-layer envelope as stored in the meta table's columns.
@@ -281,9 +323,7 @@ def seal_two_layer(
         zeroize(inner_key)
 
     outer_nonce = os.urandom(NONCE_LEN)
-    c_outer = AESGCM(k_server).encrypt(
-        outer_nonce, inner_nonce + c_inner, outer_aad
-    )
+    c_outer = AESGCM(k_server).encrypt(outer_nonce, inner_nonce + c_inner, outer_aad)
     return SealedCredential(
         key_version=version,
         hkdf_salt=hkdf_salt,
@@ -460,8 +500,8 @@ def _check_inner_aad(sub: str) -> bytes:
 
 
 def _check_outer_aad(sub: str, key_version: object) -> bytes:
-    return _CHECK_OUTER_AAD_PREFIX + _length_prefixed(sub) + _length_prefixed(
-        key_version
+    return (
+        _CHECK_OUTER_AAD_PREFIX + _length_prefixed(sub) + _length_prefixed(key_version)
     )
 
 

@@ -130,3 +130,40 @@ export interface PassphraseResetResult {
   ok: boolean
   cleared: number
 }
+
+/** A generic typed API key (a second credential type, sealed like a DB user). */
+export interface ApiKey {
+  id: number
+  sub: string
+  name: string
+  /** Key kind/provider, e.g. `tidbcloud` / `openai` / `generic`. */
+  kind: string
+  /** Optional public key id (e.g. a cloud public key / access key id). */
+  key_id: string
+  description: string
+  /** False when a passphrase reset cleared the secret; it needs re-registering. */
+  has_secret: boolean
+}
+
+export interface ApiKeyCreatePayload {
+  name: string
+  kind: string
+  key_id: string
+  description: string
+  /** The API key / secret to seal. */
+  secret: string
+  /** base64-encoded `K_user`, derived from the master passphrase in the browser. */
+  k_user: string
+}
+
+export interface ApiKeyUpdatePayload {
+  name?: string
+  /** AAD-bound; changing it requires re-entering `secret`. */
+  kind?: string
+  key_id?: string
+  description?: string
+  /** Set to rotate the sealed secret (requires `k_user`). */
+  secret?: string
+  /** Required only when `secret` is set. */
+  k_user?: string
+}

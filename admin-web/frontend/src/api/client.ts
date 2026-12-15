@@ -1,4 +1,7 @@
 import type {
+  ApiKey,
+  ApiKeyCreatePayload,
+  ApiKeyUpdatePayload,
   Connection,
   ConnectionCreatePayload,
   ConnectionPayload,
@@ -174,4 +177,28 @@ export const api = {
     request<PassphraseResetResult>(token, '/api/passphrase/reset', {
       method: 'POST',
     }),
+
+  listApiKeys: (token: string, includePending = false) =>
+    request<ApiKey[]>(
+      token,
+      `/api/api-keys${includePending ? '?include_pending=true' : ''}`,
+    ),
+
+  getApiKey: (token: string, id: number) =>
+    request<ApiKey>(token, `/api/api-keys/${id}`),
+
+  createApiKey: (token: string, payload: ApiKeyCreatePayload) =>
+    request<ApiKey>(token, '/api/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateApiKey: (token: string, id: number, payload: ApiKeyUpdatePayload) =>
+    request<ApiKey>(token, `/api/api-keys/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteApiKey: (token: string, id: number) =>
+    request<void>(token, `/api/api-keys/${id}`, { method: 'DELETE' }),
 }

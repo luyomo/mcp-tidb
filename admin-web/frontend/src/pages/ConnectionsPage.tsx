@@ -10,6 +10,7 @@ import {
   type ConnectionFormState,
 } from '../components/ConnectionForm'
 import { UserPanel } from '../components/UserPanel'
+import { ApiKeyPanel } from '../components/ApiKeyPanel'
 import { UnlockPanel } from '../components/UnlockPanel'
 import { PassphrasePanel } from '../components/PassphrasePanel'
 import { SecretInput } from '../components/SecretInput'
@@ -19,6 +20,7 @@ import {
   Copy,
   Database,
   Key,
+  KeyRound,
   Lock,
   LogOut,
   MessageCircle,
@@ -66,6 +68,7 @@ export function ConnectionsPage() {
   const [copied, setCopied] = useState(false)
   const [unlockOpen, setUnlockOpen] = useState(false)
   const [passphraseOpen, setPassphraseOpen] = useState(false)
+  const [apiKeysOpen, setApiKeysOpen] = useState(false)
   const [chatOpen, setChatOpen] = useState(false)
 
   const onUnauthorized = useCallback(() => {
@@ -327,6 +330,12 @@ export function ConnectionsPage() {
           <Key width={15} height={15} /> Keys &amp; unlock
         </button>
         <button
+          onClick={() => setApiKeysOpen((v) => !v)}
+          title="Store and manage generic API keys (a second credential type)"
+        >
+          <KeyRound width={15} height={15} /> API keys
+        </button>
+        <button
           onClick={() => setPassphraseOpen((v) => !v)}
           title="Change or reset your master passphrase"
         >
@@ -371,6 +380,10 @@ export function ConnectionsPage() {
 
       {passphraseOpen && (
         <PassphrasePanel token={token} onUnauthorized={onUnauthorized} />
+      )}
+
+      {apiKeysOpen && (
+        <ApiKeyPanel token={token} onUnauthorized={onUnauthorized} />
       )}
 
       {error && <div className="banner error">{error}</div>}

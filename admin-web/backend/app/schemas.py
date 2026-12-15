@@ -219,6 +219,54 @@ class IdentityOut(BaseModel):
     sub: str
 
 
+# -- API keys (generic typed credential pattern) -----------------------------
+
+
+class ApiKeyBase(BaseModel):
+    name: str = Field(..., description="Human readable key name, unique per owner")
+    kind: str = Field(
+        "generic", description="Key kind/provider, e.g. tidbcloud / openai / generic"
+    )
+    key_id: str = Field(
+        "", description="Optional public key id (e.g. cloud public key / access key id)"
+    )
+    description: str = Field("", description="Human readable description")
+
+
+class ApiKeyCreate(ApiKeyBase):
+    secret: str = Field(..., description="The API key / secret to seal")
+    k_user: str = Field(
+        ...,
+        description="base64-encoded K_user derived client-side from the master "
+        "passphrase via Argon2id",
+    )
+
+
+class ApiKeyUpdate(BaseModel):
+    """Partial update; omit a field (``None``) to leave it unchanged."""
+
+    name: str | None = None
+    kind: str | None = Field(
+        None, description="AAD-bound; changing it requires re-entering the secret"
+    )
+    key_id: str | None = None
+    description: str | None = None
+    secret: str | None = Field(
+        None, description="Set to rotate the sealed secret (requires ``k_user``)"
+    )
+    k_user: str | None = Field(
+        None, description="Required when ``secret`` is set: base64-encoded K_user"
+    )
+
+
+class ApiKeyOut(ApiKeyBase):
+    id: int
+    sub: str
+    #: ``False`` when the sealed secret was cleared by a passphrase reset and
+    #: the key still needs re-registration.
+    has_secret: bool = True
+
+
 # -- AG-UI chat assistant -----------------------------------------------------
 
 

@@ -93,9 +93,38 @@ CREATE TABLE IF NOT EXISTS connection_users (
 ) COMMENT 'Per-user two-layer sealed credentials for a connection profile';
 
 -- ------------------------------------------------------------
+-- API keys: generic typed credentials
+-- One row per saved API key, owned by an OIDC `sub`.  Unlike a database
+-- credential there is no target endpoint/port/database; `kind` names the
+-- provider (e.g. tidbcloud / openai / generic) and `key_id` optionally holds
+-- the public half of a key pair.  The secret is sealed with the same
+-- two-layer envelope (AAD namespace `apikey-aad-*`), so the row is inserted
+-- first and its envelope written by a follow-up UPDATE in the same
+-- transaction (cred_id is bound in the AAD); the crypto columns are therefore
+-- nullable until that update runs.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS api_keys (
+    id               BIGINT          NOT NULL AUTO_INCREMENT COMMENT 'API key id',
+    sub              VARCHAR(255)    NOT NULL                COMMENT 'OIDC sub claim of the owner (stable user id)',
+    name             VARCHAR(255)    NOT NULL                COMMENT 'Human readable key name, unique per owner',
+    kind             VARCHAR(64)     NOT NULL                COMMENT 'Key kind/provider, e.g. tidbcloud / openai / generic',
+    key_id           VARCHAR(255)    NOT NULL DEFAULT ''     COMMENT 'Optional public key id (e.g. cloud public key / access key id)',
+    description      VARCHAR(512)        NULL                COMMENT 'Human readable description',
+    cred_key_version INT                 NULL                COMMENT 'K_server version wrapping C_inner (outer layer)',
+    hkdf_salt        BINARY(16)          NULL                COMMENT 'Per-record inner HKDF salt',
+    aes_nonce        BINARY(12)          NULL                COMMENT 'Outer AES-GCM nonce',
+    ciphertext       VARBINARY(2048)     NULL                COMMENT 'Outer AES-GCM ciphertext+tag wrapping the inner envelope',
+    created_at       TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_api_keys_sub (sub),
+    UNIQUE KEY uk_api_keys_owner_name (sub, name)
+) COMMENT 'Per-user two-layer sealed API keys';
+
+-- ------------------------------------------------------------
 -- Per-user key material
--- `sub` lives on `connections`, not on the credential row, and the
--- Argon2id salt is per user (not per credential), so it is stored once.
+-- `sub` lives on `connections`/`api_keys`, not on the credential row, and
+-- the Argon2id salt is per user (not per credential), so it is stored once.
 -- `k_user_check` is a sealed marker (two-layer, requires K_server too), so
 -- a database-only breach does not enable offline passphrase guessing.
 -- ------------------------------------------------------------
