@@ -79,6 +79,9 @@ async function request<T>(
 export const api = {
   me: (token: string) => request<{ sub: string }>(token, '/api/me'),
 
+  getConfig: (token: string) =>
+    request<{ region: string }>(token, '/api/config'),
+
   argon2Salt: (token: string) =>
     request<{ argon2_salt: string }>(token, '/api/argon2-salt'),
 

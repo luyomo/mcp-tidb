@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
@@ -18,6 +19,7 @@ _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 
 #: Machine-readable code the SPA uses to trigger a Keycloak step-up.
 MFA_REQUIRED_CODE = "mfa_required"
+AUTH_TOO_OLD_CODE = "auth_too_old"
 
 
 def get_claims(
@@ -34,7 +36,7 @@ def get_claims(
     try:
         return request.app.state.verifier.verify(credentials.credentials)
     except Exception as exc:
-        log.warning("Rejected token: %s", exc)
+        log.warning("Rejected token (cause=%s)", type(exc).__name__)
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
@@ -114,4 +116,28 @@ def get_subject_mfa(
 ) -> str:
     """Like :func:`get_subject`, but also require an MFA-elevated token."""
     require_mfa(request, claims)
+    return subject_from_claims(claims)
+
+
+def get_subject_fresh_mfa(
+    request: Request, claims: dict[str, Any] = Depends(get_claims)
+) -> str:
+    """Require MFA and a recent interactive login for sensitive unlocks."""
+    require_mfa(request, claims)
+    settings: Settings = request.app.state.settings
+    auth_time = claims.get("auth_time")
+    now = int(time.time())
+    if (
+        not isinstance(auth_time, (int, float))
+        or isinstance(auth_time, bool)
+        or auth_time > now + 60
+        or now - auth_time > settings.unlock_max_auth_age
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": AUTH_TOO_OLD_CODE,
+                "message": "Recent authentication required. Sign in again to unlock.",
+            },
+        )
     return subject_from_claims(claims)

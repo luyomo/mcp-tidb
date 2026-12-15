@@ -30,6 +30,19 @@ CREATE DATABASE IF NOT EXISTS yomo_mcp_meta
 USE yomo_mcp_meta;
 
 -- ------------------------------------------------------------
+-- Deployment binding: one row per regional meta database.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS deployment_info (
+    id          TINYINT      NOT NULL PRIMARY KEY DEFAULT 1 COMMENT 'Always 1: single row',
+    region      VARCHAR(64)  NOT NULL                COMMENT 'AWS region this meta DB serves, e.g. us-east-1',
+    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_deployment_info_single CHECK (id = 1)
+) COMMENT 'Binds this meta DB to one region; servers refuse to start on mismatch';
+
+-- Insert once in each regional database, e.g.:
+--   INSERT INTO deployment_info (id, region) VALUES (1, 'us-east-1');
+
+-- ------------------------------------------------------------
 -- Primary table: connection profile (target database instance)
 -- One row per saved connection, owned by an OIDC `sub`.
 -- ------------------------------------------------------------
@@ -42,6 +55,8 @@ CREATE TABLE IF NOT EXISTS connections (
     description  VARCHAR(512)     NULL                COMMENT 'Human readable description',
     endpoint     VARCHAR(255) NOT NULL                COMMENT 'Hostname or IP of the target database',
     port         INT          NOT NULL                COMMENT 'TCP port of the target database',
+    region       VARCHAR(64)  NOT NULL DEFAULT ''     COMMENT 'AWS region served by this deployment; assigned by the admin backend',
+    is_public    TINYINT(1)   NOT NULL DEFAULT 0      COMMENT '1 = endpoint is reachable from any region; 0 = private (only `region`)',
     created_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
@@ -95,12 +110,32 @@ CREATE TABLE IF NOT EXISTS user_keys (
 -- ------------------------------------------------------------
 -- Upgrade note (existing installs)
 -- `CREATE TABLE IF NOT EXISTS` never alters an existing table, so a database
--- created before `cluster_name` existed needs it added once by hand:
+-- created before `cluster_name` / `region` / `is_public` existed needs them
+-- added once by hand:
 --
 --   ALTER TABLE connections
 --       ADD COLUMN IF NOT EXISTS cluster_name VARCHAR(255) NULL
 --       COMMENT 'Logical cluster name (human readable), for the admin UI';
+--   ALTER TABLE connections
+--       ADD COLUMN IF NOT EXISTS region VARCHAR(64) NOT NULL DEFAULT ''
+--       COMMENT 'AWS region served by this deployment; assigned by the admin backend';
+--   ALTER TABLE connections
+--       ADD COLUMN IF NOT EXISTS is_public TINYINT(1) NOT NULL DEFAULT 0
+--       COMMENT '1 = endpoint is reachable from any region; 0 = private (only `region`)';
 --
 -- (drop `IF NOT EXISTS` for MySQL 8, which does not support it here.)
+--
+-- Each regional database also needs exactly one deployment binding row:
+--
+--   INSERT INTO deployment_info (id, region) VALUES (1, 'ap-northeast-1');
+--
+-- Rows that predate the `region` column keep the DEFAULT '' and would then be
+-- filtered out of every query (`region = :region OR is_public = 1`), so run
+-- this backfill once per regional database, right after inserting the binding
+-- row, substituting that database's region:
+--
+--   UPDATE connections SET region = 'ap-northeast-1' WHERE region = '';
+--
+-- Create this row once after applying the schema. MCP and admin startup fail
+-- closed when the row is missing or does not match their configured region.
 -- ------------------------------------------------------------
-

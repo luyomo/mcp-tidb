@@ -1,0 +1,134 @@
+# Regional MCP stacks on ECS Fargate behind Cloudflare Tunnel
+
+Each region runs an isolated admin + MCP stack and its own meta DB endpoint.
+Only the public MCP transport and admin SPA/API are published through Cloudflare;
+the MCP unlock listener is reachable only through regional Service Connect.
+
+```
+ MCP client ─HTTPS─▶ mcp-<region>.tidbkit.com ───────────────┐
+ Browser ────HTTPS─▶ mcp-admin-<region>.tidbkit.com ─────┐   │
+                                                         ▼   ▼
+                      cloudflared (2 tasks) ───────► regional ECS services
+                         admin SPA/API :8000 ───────► MCP public :8080
+                               │                         ▲
+                               ├─ Service Connect ───────┘
+                               │  http://tidb-mcp-internal:8081
+                               └─ private TiDB meta DB endpoint :4000
+```
+
+Each region has its own VPC, created by this stack:
+
+```
+VPC mcp-<short>  (apne1: 10.60.0.0/16, use1: 10.61.0.0/16)
+├── public  10.x.0.0/24, 10.x.1.0/24    → internet gateway   (only the NAT gateway lives here)
+├── private 10.x.16.0/20, 10.x.32.0/20  → NAT gateway         (all ECS tasks, no public IPs)
+└── S3 gateway endpoint on the private route tables (free; ECR layers skip the NAT)
+```
+
+## Layout
+
+| Path | What it creates |
+|---|---|
+| `modules/mcp-network` | Dedicated VPC and optional TiDB Cloud interface endpoint for the regional meta DB |
+| `modules/mcp-region` | ECS cluster, Service Connect namespace, Cloudflare tunnel + ingress rules + DNS records, tunnel token in Secrets Manager, cloudflared service |
+| `modules/mcp-service` | One service with public and optional internal Service Connect ports, dedicated roles, security group and logs |
+| `envs/ap-northeast-1` | Tokyo: `module.network` + `module.region` + `for_each` over `services` |
+| `envs/us-east-1` | us-east-1: same, different CIDR and names |
+
+Each regional `services` map includes `tidb-mcp` and `mcp-admin`. The MCP service
+has `internal_port = 8081` and lists `mcp-admin` under `internal_clients`; the
+admin service points at `http://tidb-mcp-internal:8081`. Adding a region = copy
+an `envs/` folder and provision that region's own DB/key material.
+
+## Before the first apply
+
+1. **State bucket**: state lives in `s3://jay-data/terraform-repo/mcp/<region>/terraform.tfstate`
+   (bucket in us-east-1, SSE-S3, public access blocked). Turn on bucket versioning so a bad
+   apply can be rolled back, and limit access to deployers: the state contains the tunnel token.
+2. **Cloudflare API token** (an API *token*, not the Global API Key) with
+   *Account → Cloudflare Tunnel: Edit* and *Zone (tidbkit.com) → DNS: Edit*, stored as a
+   plain-string secret `terraform/cloudflare-api-token` in us-east-1. Terraform reads it at
+   run time as an ephemeral value, so it is never written to the plan or state. Whoever runs
+   Terraform needs `secretsmanager:GetSecretValue` on it. To use `$CLOUDFLARE_API_TOKEN`
+   instead, set `cloudflare_api_token_secret_id = null`.
+3. **Private meta DB endpoint**: create/approve the TiDB Cloud private endpoint
+   service for this VPC and put its service name in
+   `meta_db_endpoint_service_name`. The TiDB Cloud side must accept/register the
+   endpoint. Do **not** set `TIDB_HOST` to the endpoint's `vpce-*` DNS name:
+   pytidb only enables TLS for TiDB Cloud hostnames (`gateway01.*.tidbcloud.com`),
+   so the vpce name would connect without TLS and be rejected. Instead, set
+   `TIDB_HOST` in tfvars to the private hostname shown in the TiDB Cloud console
+   (e.g. `gateway01.privatelink.<region>.prod.aws.tidbcloud.com`), with
+   `meta_db_private_dns_enabled = true`. The output `meta_db_endpoint_dns` is a
+   diagnostic only.
+4. **Images**: push `yomo-mcp-server` and `yomo-mcp-admin` to ECR in each region
+   (or use cross-region replication) and set fixed tags. Build the admin image
+   from the repository root with
+   `docker build -f admin-web/Dockerfile -t yomo-mcp-admin:<tag> .`.
+5. **App secrets**: store distinct `K_SERVER_V1` values per region. The MCP and
+   admin in one region must use the same regional key and meta DB credentials.
+   Reference JSON secret keys as `"<secret-arn>:<KEY>::"`; plain settings go in
+   `environment`.
+6. **Database binding**: apply `docs/ddl/yomo_mcp_meta.sql` to each regional DB,
+   insert exactly one `deployment_info` row with the AWS region, then backfill
+   pre-existing rows so the region filter keeps them:
+   `UPDATE connections SET region = '<region>' WHERE region = '';` (run once per
+   regional DB; without it, rows that predate the `region` column match no query).
+   Use a dedicated database user for the app.
+7. **cloudflared version**: pinned to `2026.12.0` (multi-arch). To upgrade, pick a tag from
+   hub.docker.com/r/cloudflare/cloudflared/tags and set `cloudflared_image`.
+
+## Rollout order
+
+Upgrading an existing deployment to the regional model is not a single apply:
+the new MCP/admin images require settings that must exist before they start.
+Do it in this order so no step leaves a service unable to boot.
+
+1. **Meta DB**: apply the DDL, insert the `deployment_info` row, and run the
+   region backfill (`UPDATE connections SET region = '<region>' WHERE region = '';`).
+   See "Before the first apply" step 6.
+2. **Keycloak**: provision each region's MCP resource URL / audience and the
+   admin audience — see `docs/keycloak-mcp-realm.md`.
+3. **MCP image**: deploy the new `yomo-mcp-server` (it now needs `YOMO_MCP_REGION`,
+   `YOMO_MCP_INTERNAL_PORT`, `YOMO_MCP_UNLOCK_AUDIENCE` and `YOMO_MCP_AUDIENCE`;
+   it refuses to start without them).
+4. **Admin image**: deploy the new `yomo-mcp-admin`.
+5. **Terraform**: apply the regional stack (VPC, endpoint, tunnel, services).
+
+For local development, the unlock routes are needed by the admin UI, so run the
+MCP process with the internal port bound (`YOMO_MCP_INTERNAL_PORT` a real port,
+e.g. `8081`) rather than `0`, which disables them.
+
+## Deploy
+
+```bash
+cd envs/ap-northeast-1
+cp terraform.tfvars.example terraform.tfvars   # fill in
+terraform init
+terraform plan
+terraform apply
+```
+
+## After the first apply
+
+- Confirm the endpoint is accepted by TiDB Cloud and check the output
+  `meta_db_endpoint_dns`. Terraform permits TCP 4000 only from the service SGs
+  marked `meta_db_client`; the internal MCP port is allowed only from the
+  configured admin SG.
+- After private connectivity is verified, remove the old NAT egress IP firewall
+  rule from the TiDB Cloud meta DB. Keep the private endpoint as the only DB path.
+- To reach an existing VPC (e.g. Aurora in jay-ws), peer it and add routes to the
+  output `private_route_table_ids`; the CIDRs were chosen not to overlap.
+- Stateful services (`stateful = true`, e.g. tidb-mcp) keep unlock state in one
+  process and stop the old task before deployment. A restart clears its RAM-only
+  unlock state; users must approve again.
+
+## Notes
+
+- Cost of the network: one NAT gateway is about USD 0.045/h (≈ 33/month) plus
+  USD 0.045/GB processed, per region. `single_nat_gateway = false` adds one per AZ.
+- `stateful = true` deploys stop the old task before starting the new one
+  (min 0% / max 100%), so two copies never run at the same time.
+- cloudflared is stateless and runs 2 tasks; both join the same regional tunnel.
+- Do not share one tunnel between regions: Cloudflare would send a region's
+  hostname to connectors in the other region.

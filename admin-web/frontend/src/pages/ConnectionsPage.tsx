@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { api } from '../api/client'
+import { rememberReturnTo } from '../auth/config'
 import { useApiErrorHandler, useMfaVerified } from '../auth/mfa'
 import {
   ConnectionForm,
@@ -49,6 +50,7 @@ export function ConnectionsPage() {
   const mfaVerified = useMfaVerified()
 
   const [connections, setConnections] = useState<Connection[]>([])
+  const [siteRegion, setSiteRegion] = useState('')
   const [mode, setMode] = useState<Mode>('idle')
   const [selected, setSelected] = useState<Connection | null>(null)
   const [form, setForm] = useState<ConnectionFormState>(emptyForm)
@@ -70,6 +72,17 @@ export function ConnectionsPage() {
     void signinRedirect()
   }, [signinRedirect])
 
+  const reauthenticateUnlock = useCallback(async () => {
+    // A popup opened here (after Argon2 derivation + a failed API call) is
+    // outside the original click's user activation, so browsers block it. Use a
+    // full-page redirect with max_age=0 to force a fresh interactive login;
+    // rememberReturnTo() keeps the ?unlock=1&user_ids=... deep link, and the
+    // user resubmits after the redirect.
+    rememberReturnTo()
+    await signinRedirect({ extraQueryParams: { max_age: '0' } })
+    return ''
+  }, [signinRedirect])
+
   const handleError = useApiErrorHandler(onUnauthorized, setError)
 
   const load = useCallback(async () => {
@@ -88,6 +101,22 @@ export function ConnectionsPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useEffect(() => {
+    if (!token) return
+    let cancelled = false
+    api
+      .getConfig(token)
+      .then(({ region }) => {
+        if (!cancelled) setSiteRegion(region)
+      })
+      .catch(() => {
+        /* Region display is informational; the API remains usable. */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [token])
 
   const startCreate = () => {
     setMode('create')
@@ -193,6 +222,7 @@ export function ConnectionsPage() {
           endpoint: form.endpoint,
           port,
           description: form.description,
+          is_public: form.is_public,
           user_name: form.user_name,
           password: form.password,
           user_description: form.user_description,
@@ -210,6 +240,7 @@ export function ConnectionsPage() {
           endpoint: form.endpoint,
           port,
           description: form.description,
+          is_public: form.is_public,
         })
         await load()
         setSelected(updated)
@@ -281,6 +312,7 @@ export function ConnectionsPage() {
           MCP Admin
         </div>
         <span className="pill">Zero-Trust Control Plane</span>
+        <span className="pill">Region: {siteRegion || 'Loading…'}</span>
         <div className="spacer" />
         <button
           onClick={() => setChatOpen((v) => !v)}
@@ -324,7 +356,11 @@ export function ConnectionsPage() {
       </header>
 
       {unlockOpen && (
-        <UnlockPanel token={token} onUnauthorized={onUnauthorized} />
+        <UnlockPanel
+          token={token}
+          onUnauthorized={onUnauthorized}
+          reauthenticate={reauthenticateUnlock}
+        />
       )}
 
       {chatOpen && (

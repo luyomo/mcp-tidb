@@ -1,0 +1,83 @@
+# Copy to terraform.tfvars and fill in. No secret values here: secrets are
+# referenced by ARN and their values live only in Secrets Manager.
+
+# Dedicated VPC created by this stack (public subnets + NAT, private subnets for ECS).
+vpc_cidr           = "10.61.0.0/16" # must not overlap any VPC you may peer with
+az_count           = 2
+single_nat_gateway = true # false = one NAT per AZ (about USD 33/month more each)
+
+cloudflare_account_id = "REPLACE"
+# API token is read from Secrets Manager "terraform/cloudflare-api-token" (us-east-1) by default.
+# cloudflare_api_token_secret_id = "terraform/cloudflare-api-token"
+cloudflare_zone_id    = "REPLACE" # tidbkit.com
+
+meta_db_endpoint_service_name = "com.amazonaws.vpce.us-east-1.vpce-svc-REPLACE"
+meta_db_private_dns_enabled   = true
+
+services = {
+  # -> mcp-us-east-1.tidbkit.com; old hostname remains until clients migrate.
+  tidb-mcp = {
+    image           = "729581434105.dkr.ecr.us-east-1.amazonaws.com/yomo-mcp-server:REPLACE-TAG"
+    hostname_prefix = "mcp"
+    extra_hostnames = ["tidb-mcp-us-east-1.tidbkit.com"]
+    stateful        = true
+    internal_port   = 8081
+    internal_clients = ["mcp-admin"]
+    meta_db_client  = true
+
+    environment = {
+      YOMO_MCP_REGION          = "us-east-1"
+      YOMO_MCP_INTERNAL_PORT   = "8081"
+      YOMO_MCP_RESOURCE_URL    = "https://mcp-us-east-1.tidbkit.com"
+      YOMO_MCP_ADMIN_WEB_URL   = "https://mcp-admin-us-east-1.tidbkit.com"
+      YOMO_MCP_UNLOCK_AUDIENCE = "tidb-mcp-unlock"
+      YOMO_MCP_UNLOCK_MFA_AMR = "otp"
+      YOMO_MCP_UNLOCK_MAX_AUTH_AGE = "600"
+      YOMO_MCP_AUDIENCE        = "https://mcp-us-east-1.tidbkit.com"
+      # TiDB Cloud private hostname from the console (NOT the vpce-* name).
+      TIDB_HOST                = "gateway01.privatelink.us-east-1.prod.aws.tidbcloud.com"
+      TIDB_PORT                = "4000"
+      TIDB_USERNAME            = "mcp_meta"
+      YOMO_MCP_META_DATABASE   = "yomo_mcp_meta"
+      ACTIVE_SERVER_KEY_VERSION = "1"
+    }
+
+    secrets = {
+      TIDB_PASSWORD = "arn:aws:secretsmanager:us-east-1:729581434105:secret:tidb-mcp/use1/env-REPLACE:TIDB_PASSWORD::"
+      K_SERVER_V1   = "arn:aws:secretsmanager:us-east-1:729581434105:secret:tidb-mcp/use1/env-REPLACE:K_SERVER_V1::"
+    }
+  }
+
+  mcp-admin = {
+    image          = "729581434105.dkr.ecr.us-east-1.amazonaws.com/yomo-mcp-admin:REPLACE-TAG"
+    container_port = 8000
+    public         = true
+    hostname_prefix = "mcp-admin"
+    stateful       = false
+    meta_db_client = true
+
+    environment = {
+      MCP_ADMIN_REGION          = "us-east-1"
+      MCP_ADMIN_MCP_SERVER_URL  = "http://tidb-mcp-internal:8081"
+      MCP_ADMIN_HOST            = "0.0.0.0"
+      MCP_ADMIN_PORT            = "8000"
+      # Admin tokens carry aud=tidb-mcp-unlock (the admin SPA's audience mapper),
+      # so this rejects MCP-client tokens (tidb-mcp-trae / dynamic clients).
+      MCP_ADMIN_AUDIENCE        = "tidb-mcp-unlock"
+      MCP_ADMIN_OIDC_DISCOVERY_URL = "https://auth.tidbkit.com/realms/mcp/.well-known/openid-configuration"
+      MCP_ADMIN_REQUIRE_MFA     = "true"
+      MCP_ADMIN_MFA_AMR         = "otp"
+      MCP_ADMIN_UNLOCK_MAX_AUTH_AGE = "600"
+      MCP_ADMIN_CORS_ORIGINS    = ""
+      TIDB_PORT                 = "4000"
+      TIDB_USERNAME             = "mcp_meta"
+      YOMO_MCP_META_DATABASE    = "yomo_mcp_meta"
+      ACTIVE_SERVER_KEY_VERSION = "1"
+    }
+
+    secrets = {
+      TIDB_PASSWORD = "arn:aws:secretsmanager:us-east-1:729581434105:secret:mcp-admin/use1/env-REPLACE:TIDB_PASSWORD::"
+      K_SERVER_V1   = "arn:aws:secretsmanager:us-east-1:729581434105:secret:mcp-admin/use1/env-REPLACE:K_SERVER_V1::"
+    }
+  }
+}

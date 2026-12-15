@@ -1,0 +1,45 @@
+name: Terraform
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "deploy/terraform/**"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "deploy/terraform/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - us-east-1
+          - ap-northeast-1
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/${{ matrix.env }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.0"
+      # -backend=false so validation needs no state bucket or AWS credentials.
+      # `terraform plan` requires live credentials and is run at deploy time.
+      - name: Init (no backend)
+        run: terraform init -backend=false -input=false
+      - name: Validate
+        run: terraform validate

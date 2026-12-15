@@ -17,7 +17,7 @@ from ..chat import AGUI_PROTOCOL_VERSION, run_agui
 from ..schemas import AgUiRunInput
 from ..security import get_bearer_token, get_subject
 from ..service import AdminService
-from .connections import _proxy_mcp, get_service
+from .connections import _aggregate_unlock_status, get_service
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -38,10 +38,14 @@ def agui_chat(
 
     def unlock_status() -> dict:
         """Best-effort unlock state; mirrors ``GET /api/keys`` semantics."""
-        try:
-            return _proxy_mcp(request, token, "/unlock-status", method="GET")
-        except Exception as exc:  # noqa: BLE001 - status is best-effort
-            return {"available": False, "message": str(exc)}
+        available, unlocked, expires_in = _aggregate_unlock_status(service, token)
+        if not available:
+            return {"available": False, "message": "Could not reach any MCP server"}
+        return {
+            "available": True,
+            "unlocked": sorted(unlocked),
+            "expires_in": expires_in,
+        }
 
     # A sync generator: Starlette runs it in a threadpool while the request
     # streams, which keeps the blocking model/DB calls off the event loop.

@@ -55,6 +55,7 @@ dev = [
     "mcp>=2.0.0,<3",
     "pillow",
     "boto3>=1.39.9",
+    "fastapi>=0.115",
 ]
 
 # Test

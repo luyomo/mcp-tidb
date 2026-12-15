@@ -8,12 +8,16 @@ credentials with a live connection test before anything is persisted.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from pytidb import TiDBClient
 from pytidb.ext.mcp.store import MetaStore, connect_meta_client
 
 log = logging.getLogger("mcp_admin.service")
+
+#: A connection probe provided by the admin route, executed through this
+#: region's internal MCP listener.
+ConnectionProbe = Callable[..., str]
 
 
 class NotFoundError(Exception):
@@ -31,12 +35,28 @@ class ConnectionTestError(Exception):
 class AdminService:
     """Owns the meta-database client and the ownership rules for the API."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, mcp_server_url: str | None = None, region: str | None = None
+    ) -> None:
         self._client = connect_meta_client()
-        self._meta = MetaStore(self._client)
+        self._meta = MetaStore(self._client, region=region)
+        self.mcp_server_url = (mcp_server_url or "").rstrip("/") or None
+        self.region = region
 
     def close(self) -> None:
         self._client.disconnect()
+
+    def assert_deployment_region(self) -> None:
+        """Fail startup unless the meta DB is bound to this admin's region."""
+        if not self.region:
+            raise RuntimeError("MCP_ADMIN_REGION is required")
+        configured_region = self._meta.get_deployment_region()
+        if configured_region != self.region:
+            raise RuntimeError(
+                "Meta DB region mismatch: "
+                f"deployment_info.region={configured_region!r}, "
+                f"MCP_ADMIN_REGION={self.region!r}"
+            )
 
     def argon2_salt(self, sub: str) -> bytes:
         """Return (create on first use) the caller's per-``sub`` Argon2id salt.
@@ -56,7 +76,7 @@ class AdminService:
         try:
             return self._meta.verify_k_user(sub, k_user)
         except Exception as exc:  # noqa: BLE001 - never leak crypto internals
-            log.warning("passphrase verification failed: %s", exc)
+            log.warning("passphrase verification failed (cause=%s)", type(exc).__name__)
             return False
 
     # -- ownership helpers ---------------------------------------------------
@@ -106,12 +126,13 @@ class AdminService:
             if client is not None:
                 client.disconnect()
 
-    def test_saved_connection(self, sub: str, db_id: int, k_user: bytes) -> str:
-        """Test a saved connection by decrypting its stored credential.
+    def saved_target(self, sub: str, db_id: int, k_user: bytes) -> dict[str, Any]:
+        """Return the decrypted connection target of a saved connection.
 
         Opens the (two-layer) stored password with the caller-supplied
-        ``k_user`` and runs a live connection test.  The connection's first
-        saved credential is used.
+        ``k_user``; the connection's first saved credential is used.  The
+        caller (the route) then runs the reachability test -- possibly from the
+        connection's own region rather than from the admin backend.
         """
         self._owned_connection(sub, db_id)
         users = self._meta.list_connection_users(db_id)
@@ -123,13 +144,13 @@ class AdminService:
             raise ConnectionTestError(
                 f"Could not decrypt the stored credential: {exc}"
             ) from exc
-        return self.test_connection(
-            endpoint=target.endpoint,
-            port=int(target.port),
-            user_name=target.user_name,
-            password=target.password,
-            db_name=target.db_name,
-        )
+        return {
+            "endpoint": target.endpoint,
+            "port": int(target.port),
+            "user_name": target.user_name,
+            "password": target.password,
+            "db_name": target.db_name,
+        }
 
     # -- connection profiles -------------------------------------------------
 
@@ -166,9 +187,13 @@ class AdminService:
         user_description: str,
         k_user: bytes,
         cluster_name: str = "",
+        region: str = "",
+        is_public: bool = False,
+        verify: ConnectionProbe | None = None,
     ) -> dict[str, Any]:
-        # Verify before persisting: never store unreachable credentials.
-        self.test_connection(
+        # Verify before persisting: never store unreachable credentials. The
+        # probe always runs through this deployment's regional MCP.
+        (verify or self.test_connection)(
             endpoint=endpoint,
             port=port,
             user_name=user_name,
@@ -183,6 +208,8 @@ class AdminService:
             port=port,
             description=description,
             cluster_name=cluster_name,
+            region=self.region or "",
+            is_public=is_public,
         )
         self._meta.insert_connection_user_v2(
             pt_id=db_id,
@@ -204,6 +231,8 @@ class AdminService:
         port: int,
         description: str,
         cluster_name: str = "",
+        region: str = "",
+        is_public: bool = False,
     ) -> dict[str, Any]:
         self._owned_connection(sub, db_id)
         self._meta.update_connection(
@@ -214,6 +243,8 @@ class AdminService:
             port=port,
             description=description,
             cluster_name=cluster_name,
+            region=self.region or "",
+            is_public=is_public,
         )
         return self._owned_connection(sub, db_id)
 
@@ -236,9 +267,10 @@ class AdminService:
         password: str,
         description: str,
         k_user: bytes,
+        verify: ConnectionProbe | None = None,
     ) -> dict[str, Any]:
         profile = self._owned_connection(sub, db_id)
-        self.test_connection(
+        (verify or self.test_connection)(
             endpoint=profile["endpoint"],
             port=profile["port"],
             user_name=user_name,
@@ -265,6 +297,7 @@ class AdminService:
         password: str | None,
         description: str | None,
         k_user: bytes | None,
+        verify: ConnectionProbe | None = None,
     ) -> dict[str, Any]:
         profile, user = self._owned_user(sub, user_id)
         new_name = user_name or user["user_name"]
@@ -277,7 +310,7 @@ class AdminService:
                 raise ForbiddenError(
                     "A master passphrase is required to update a credential"
                 )
-            self.test_connection(
+            (verify or self.test_connection)(
                 endpoint=profile["endpoint"],
                 port=profile["port"],
                 user_name=new_name,
@@ -300,6 +333,15 @@ class AdminService:
         updated = self._meta.get_connection_user(user_id)
         assert updated is not None
         return updated
+
+    def connection_for_user(self, sub: str, user_id: int) -> dict[str, Any]:
+        """Return the connection profile a credential belongs to (ownership-checked).
+
+        Used by the admin route to pick the right region's MCP when verifying a
+        credential update.
+        """
+        profile, _ = self._owned_user(sub, user_id)
+        return profile
 
     def delete_user(self, sub: str, user_id: int) -> None:
         self._owned_user(sub, user_id)

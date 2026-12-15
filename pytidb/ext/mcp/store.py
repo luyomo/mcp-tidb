@@ -72,13 +72,13 @@ class UnlockStore:
     generated for that unlock -- never ``K_server`` and never persisted.  Both
     the ``kek`` and the wrapped keys live only in this process's memory, keyed
     by ``sub`` so one user's unlock can never satisfy another's request, and are
-    zeroized when their TTL lapses, on :meth:`lock` / :meth:`clear`, or at
-    process exit.
+    zeroized when their TTL lapses, when invalidated, on :meth:`lock` /
+    :meth:`clear`, or at process exit.
 
     The TTL is **absolute**: the deadline is fixed at unlock time and is never
     refreshed by reads, so a session auto-locks once the chosen window elapses.
     A TTL of ``None`` (or any non-positive value) means *forever* -- the session
-    stays unlocked until a manual lock or process exit.
+    stays unlocked until invalidated, manually locked, or process exit.
     """
 
     def __init__(self) -> None:
@@ -117,9 +117,7 @@ class UnlockStore:
             self._drop(sub)
             self._sessions[sub] = session
 
-    def get_key(
-        self, sub: str, cred_id: int, key_version: int
-    ) -> Optional[bytearray]:
+    def get_key(self, sub: str, cred_id: int, key_version: int) -> Optional[bytearray]:
         """Return a live inner key for one of ``sub``'s credentials.
 
         Returns a freshly allocated :class:`bytearray` the caller must zeroize
@@ -149,7 +147,11 @@ class UnlockStore:
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - a bad entry just misses
-                log.warning("failed to unwrap key for cred %s: %s", cred_id, exc)
+                log.warning(
+                    "failed to unwrap key for cred %s (cause=%s)",
+                    cred_id,
+                    type(exc).__name__,
+                )
                 return None
             return key
 
@@ -185,9 +187,7 @@ class UnlockStore:
         """Drop and zeroize ``sub``'s unlock session (or a single credential).
 
         With ``cred_id`` set only that credential's wrapped key is dropped
-        (returns 0 or 1); otherwise the whole session is dropped.  Used by the
-        MCP server's ``/lock`` route so a user can remove a password from memory
-        again.
+        (returns 0 or 1); otherwise the whole session is dropped.
         """
         with self._lock:
             session = self._sessions.get(sub)
@@ -285,8 +285,10 @@ class MetaStore:
         client: TiDBClient,
         keyring: Optional[ServerKeyring] = None,
         unlock_store: Optional[UnlockStore] = None,
+        region: Optional[str] = None,
     ):
         self._client = client
+        self._region = region
         self._keyring = keyring if keyring is not None else keyring_from_env()
         self._unlock_store = (
             unlock_store if unlock_store is not None else get_unlock_store()
@@ -294,44 +296,77 @@ class MetaStore:
 
     def list_connections(self, sub: Optional[str] = None) -> list[dict]:
         """List connection profiles, optionally filtered to one owner (``sub``)."""
+        region_clause = ""
+        params: dict[str, object] = {}
+        if self._region:
+            region_clause = " AND (region = :region OR is_public = 1)"
+            params["region"] = self._region
         if sub:
+            params["sub"] = sub
             return self._client.query(
                 "SELECT id, sub, cluster_name, db_name, db_type, description, "
-                "endpoint, port "
-                "FROM connections WHERE sub = :sub ORDER BY id",
-                {"sub": sub},
+                "endpoint, port, region, is_public "
+                f"FROM connections WHERE sub = :sub{region_clause} ORDER BY id",
+                params,
             ).to_list()
         return self._client.query(
             "SELECT id, sub, cluster_name, db_name, db_type, description, "
-            "endpoint, port "
-            "FROM connections ORDER BY id"
+            "endpoint, port, region, is_public "
+            f"FROM connections WHERE 1 = 1{region_clause} ORDER BY id",
+            params,
         ).to_list()
 
     def get_connection(self, db_id: int) -> Optional[dict]:
         """Return a single connection profile by id, or ``None``."""
+        region_clause = ""
+        params: dict[str, object] = {"id": db_id}
+        if self._region:
+            region_clause = " AND (region = :region OR is_public = 1)"
+            params["region"] = self._region
         rows = self._client.query(
             "SELECT id, sub, cluster_name, db_name, db_type, description, "
-            "endpoint, port "
-            "FROM connections WHERE id = :id",
-            {"id": db_id},
+            "endpoint, port, region, is_public "
+            f"FROM connections WHERE id = :id{region_clause}",
+            params,
         ).to_list()
         return rows[0] if rows else None
 
+    def get_deployment_region(self) -> str:
+        """Return the region bound to this meta DB; require exactly one row."""
+        rows = self._client.query(
+            "SELECT region FROM deployment_info WHERE id = 1"
+        ).to_list()
+        if len(rows) != 1:
+            raise RuntimeError("deployment_info must contain exactly one row with id=1")
+        return str(rows[0]["region"])
+
     def get_connection_user(self, user_id: int) -> Optional[dict]:
         """Return a single database user row (including ``pt_id``), or ``None``."""
+        region_clause = ""
+        params: dict[str, object] = {"id": user_id}
+        if self._region:
+            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         rows = self._client.query(
-            "SELECT id, pt_id, user_name, description FROM connection_users "
-            "WHERE id = :id",
-            {"id": user_id},
+            "SELECT u.id, u.pt_id, u.user_name, u.description "
+            "FROM connection_users u JOIN connections c ON c.id = u.pt_id "
+            f"WHERE u.id = :id{region_clause}",
+            params,
         ).to_list()
         return rows[0] if rows else None
 
     def list_connection_users(self, db_id: int) -> list[dict]:
         """List the database users of a connection profile (credentials omitted)."""
+        region_clause = ""
+        params: dict[str, object] = {"pt_id": db_id}
+        if self._region:
+            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         return self._client.query(
-            "SELECT id, pt_id, user_name, description FROM connection_users "
-            "WHERE pt_id = :pt_id ORDER BY id",
-            {"pt_id": db_id},
+            "SELECT u.id, u.pt_id, u.user_name, u.description "
+            "FROM connection_users u JOIN connections c ON c.id = u.pt_id "
+            f"WHERE u.pt_id = :pt_id{region_clause} ORDER BY u.id",
+            params,
         ).to_list()
 
     def resolve(
@@ -344,13 +379,18 @@ class MetaStore:
         raises :class:`CredentialLockedError` so the caller can prompt for an
         unlock.
         """
+        region_clause = ""
+        params: dict[str, object] = {"user_id": user_id}
+        if self._region:
+            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         rows = self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, "
             "       u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
             "       c.sub, c.endpoint, c.port, c.db_name, c.db_type "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
-            "WHERE u.id = :user_id",
-            {"user_id": user_id},
+            f"WHERE u.id = :user_id{region_clause}",
+            params,
         ).to_list()
         if not rows:
             raise ValueError(f"No database user found with id {user_id}")
@@ -398,13 +438,21 @@ class MetaStore:
                 f"credential {row['user_id']} is locked; unlock it first"
             )
         try:
-            return open_two_layer_with_inner_key(
-                sealed,
-                inner_key=inner_key,
-                keyring=self._keyring,
-                inner_aad=inner_aad,
-                outer_aad=outer_aad,
-            ).decode("utf-8")
+            try:
+                return open_two_layer_with_inner_key(
+                    sealed,
+                    inner_key=inner_key,
+                    keyring=self._keyring,
+                    inner_aad=inner_aad,
+                    outer_aad=outer_aad,
+                ).decode("utf-8")
+            except Exception as exc:
+                # A passphrase change/reset can replace a credential envelope
+                # while this process still holds its old key for the same id.
+                self._unlock_store.lock(row["sub"], int(row["user_id"]))
+                raise CredentialLockedError(
+                    f"credential {row['user_id']} changed; unlock it again"
+                ) from exc
         finally:
             zeroize(inner_key)
 
@@ -452,14 +500,17 @@ class MetaStore:
         port: int,
         description: str = "",
         cluster_name: str = "",
+        region: str = "",
+        is_public: bool = False,
     ) -> int:
         """Insert a connection profile and return its new id."""
         with self._client.session():
             self._client.execute(
                 "INSERT INTO connections "
-                "(sub, cluster_name, db_name, db_type, description, endpoint, port) "
+                "(sub, cluster_name, db_name, db_type, description, endpoint, port, "
+                "region, is_public) "
                 "VALUES (:sub, :cluster_name, :db_name, :db_type, :description, "
-                ":endpoint, :port)",
+                ":endpoint, :port, :region, :is_public)",
                 {
                     "sub": sub,
                     "cluster_name": cluster_name or None,
@@ -468,6 +519,8 @@ class MetaStore:
                     "description": description,
                     "endpoint": endpoint,
                     "port": port,
+                    "region": region,
+                    "is_public": 1 if is_public else 0,
                 },
                 raise_error=True,
             )
@@ -660,12 +713,17 @@ class MetaStore:
 
     def get_connection_user_profile(self, user_id: int) -> Optional[dict]:
         """Return a credential row joined with its profile's context fields."""
+        region_clause = ""
+        params: dict[str, object] = {"id": user_id}
+        if self._region:
+            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         rows = self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, c.sub, c.db_name, "
             "       c.db_type, c.endpoint, c.port "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
-            "WHERE u.id = :id",
-            {"id": user_id},
+            f"WHERE u.id = :id{region_clause}",
+            params,
         ).to_list()
         return rows[0] if rows else None
 
@@ -708,13 +766,16 @@ class MetaStore:
         port: int,
         description: str = "",
         cluster_name: str = "",
+        region: str = "",
+        is_public: bool = False,
     ) -> None:
         """Update an existing connection profile in place."""
         with self._client.session():
             self._client.execute(
                 "UPDATE connections SET cluster_name = :cluster_name, "
                 "db_name = :db_name, db_type = :db_type, "
-                "endpoint = :endpoint, port = :port, description = :description "
+                "endpoint = :endpoint, port = :port, description = :description, "
+                "region = :region, is_public = :is_public "
                 "WHERE id = :id",
                 {
                     "id": db_id,
@@ -724,6 +785,8 @@ class MetaStore:
                     "endpoint": endpoint,
                     "port": port,
                     "description": description,
+                    "region": region,
+                    "is_public": 1 if is_public else 0,
                 },
                 raise_error=True,
             )
@@ -790,11 +853,16 @@ class MetaStore:
 
     def list_credential_envelopes(self, sub: str) -> list[dict]:
         """List the credential envelopes owned by ``sub`` (id/version/salt)."""
+        region_clause = ""
+        params: dict[str, object] = {"sub": sub}
+        if self._region:
+            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         return self._client.query(
             "SELECT u.id AS user_id, u.cred_key_version, u.hkdf_salt "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
-            "WHERE c.sub = :sub AND u.ciphertext IS NOT NULL",
-            {"sub": sub},
+            f"WHERE c.sub = :sub AND u.ciphertext IS NOT NULL{region_clause}",
+            params,
         ).to_list()
 
     def list_keys(self, sub: str, *, include_pending: bool = False) -> list[dict]:
@@ -808,16 +876,21 @@ class MetaStore:
         passphrase reset, i.e. pending re-registration).
         """
         where = "c.sub = :sub"
+        params: dict[str, object] = {"sub": sub}
         if not include_pending:
             where += " AND u.ciphertext IS NOT NULL"
+        if self._region:
+            where += " AND (c.region = :region OR c.is_public = 1)"
+            params["region"] = self._region
         return self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, u.description, "
             "       c.cluster_name, c.db_name, c.db_type, c.endpoint, c.port, "
+            "       c.region, c.is_public, "
             "       u.ciphertext IS NOT NULL AS has_secret "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
             f"WHERE {where} "
             "ORDER BY c.id, u.id",
-            {"sub": sub},
+            params,
         ).to_list()
 
     def unlock(
@@ -901,9 +974,8 @@ class MetaStore:
         (``K_SERVER_V<old>`` and ``K_SERVER_V<to_version>``).  Returns the number
         of rows re-wrapped; already-current rows are skipped.
         """
-        rows = self._joined_credential_rows(sub)
         count = 0
-        for row in rows:
+        for row in self._joined_credential_rows(sub):
             from_version = int(row["cred_key_version"])
             if from_version == int(to_version):
                 continue
@@ -934,4 +1006,3 @@ class MetaStore:
                 )
             count += 1
         return count
-

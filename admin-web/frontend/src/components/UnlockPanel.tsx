@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
-import { useApiErrorHandler } from '../auth/mfa'
+import { retryAfterFreshAuth, useApiErrorHandler } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
 import { SecretInput } from './SecretInput'
@@ -19,6 +19,7 @@ import {
 interface Props {
   token: string
   onUnauthorized: () => void
+  reauthenticate: () => Promise<string>
 }
 
 interface Notice {
@@ -45,7 +46,7 @@ function formatDuration(seconds: number): string {
   return `${seconds}s`
 }
 
-export function UnlockPanel({ token, onUnauthorized }: Props) {
+export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
   const [keys, setKeys] = useState<KeyInfo[]>([])
   const [available, setAvailable] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -55,7 +56,7 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [passphrase, setPassphrase] = useState('')
   const [showPass, setShowPass] = useState(false)
-  const [ttl, setTtl] = useState<TtlValue>('forever')
+  const [ttl, setTtl] = useState<TtlValue>('3600')
 
   const handleError = useApiErrorHandler(onUnauthorized, setError)
 
@@ -107,7 +108,12 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
       const { argon2_salt } = await api.argon2Salt(token)
       const k_user = await deriveKUser(passphrase, argon2_salt)
       const ttlSeconds = ttl === 'forever' ? 0 : Number(ttl)
-      const result = await api.unlock(token, k_user, selectedIds, ttlSeconds)
+      const result = await retryAfterFreshAuth(
+        token,
+        (freshToken) =>
+          api.unlock(freshToken, k_user, selectedIds, ttlSeconds),
+        reauthenticate,
+      )
       setPassphrase('')
       if (result.ok) {
         const validity = result.expires_in
@@ -128,19 +134,18 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
     }
   }
 
-  const runLock = async (ids: number[]) => {
-    if (!ids.length) return
+  const runLock = async () => {
+    if (!selectedIds.length) return
     setBusy(true)
     setError(null)
     setNotice(null)
     try {
-      const result = await api.lock(token, ids)
+      const result = await api.lock(token, selectedIds)
       if (result.ok) {
         setNotice({
           ok: true,
-          text: `Locked ${result.locked ?? ids.length} credential(s)`,
+          text: `Locked ${result.locked} credential(s)`,
         })
-        setSelected((prev) => new Set([...prev].filter((id) => !ids.includes(id))))
         await load()
       } else {
         setNotice({ ok: false, text: result.message ?? 'Lock failed' })
@@ -180,6 +185,11 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
         </div>
       )}
 
+      <p className="muted">
+        Unlocked credentials remain in this region's MCP memory until their TTL
+        expires or the service restarts.
+      </p>
+
       {error && <p className="error">{error}</p>}
 
       {notice && (
@@ -215,7 +225,6 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
               <th>Key</th>
               <th>Cluster</th>
               <th>Status</th>
-              <th className="right">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -239,6 +248,11 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
                       <Database width={13} height={13} />
                       {key.cluster_name || `#${key.pt_id}`}
                       <span className="badge type">{key.db_type}</span>
+                      {key.is_public ? (
+                        <span className="badge type">public</span>
+                      ) : key.region ? (
+                        <span className="badge type">{key.region}</span>
+                      ) : null}
                     </span>
                     <span className="conn-cell-endpoint mono">
                       {key.db_name} · {key.endpoint}:{key.port}
@@ -252,20 +266,11 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
                     <span className="pill">Locked</span>
                   )}
                 </td>
-                <td className="right nowrap">
-                  <button
-                    onClick={() => void runLock([key.user_id])}
-                    disabled={busy || !key.unlocked || !available}
-                    title="Remove this credential from the MCP server's memory"
-                  >
-                    <Lock width={13} height={13} /> Lock
-                  </button>
-                </td>
               </tr>
             ))}
             {keys.length === 0 && (
               <tr>
-                <td colSpan={5} className="muted">
+                <td colSpan={4} className="muted">
                   No keys yet. Create a connection and add a database user first.
                 </td>
               </tr>
@@ -329,9 +334,9 @@ export function UnlockPanel({ token, onUnauthorized }: Props) {
           {busy ? 'Working…' : `Unlock selected (${selectedIds.length})`}
         </button>
         <button
-          onClick={() => void runLock(selectedIds)}
+          onClick={() => void runLock()}
           disabled={busy || !available || !selectedIds.length}
-          title="Remove the selected credentials from the MCP server's memory"
+          title="Drop the selected credentials from the MCP server's memory now"
         >
           <Lock width={14} height={14} /> Lock selected ({selectedIds.length})
         </button>

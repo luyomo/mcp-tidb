@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -38,9 +39,14 @@ async def lifespan(app: FastAPI):
     log.info("OIDC discovery: %s", settings.oidc_discovery_url)
     app.state.settings = settings
     app.state.verifier = OIDCVerifier(settings)
+    if not settings.region:
+        raise RuntimeError("MCP_ADMIN_REGION is required")
     log.info("Connecting to meta database...")
-    app.state.service = AdminService()
+    app.state.service = AdminService(
+        mcp_server_url=settings.mcp_server_url, region=settings.region
+    )
     try:
+        app.state.service.assert_deployment_region()
         yield
     finally:
         app.state.service.close()
@@ -61,6 +67,10 @@ def create_app() -> FastAPI:
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/config", tags=["meta"])
+    def public_config() -> dict[str, str]:
+        return {"region": settings.region or ""}
+
     @app.exception_handler(NotFoundError)
     async def _not_found(_request: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
@@ -75,12 +85,20 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
-        # Log the full traceback for the operator, but still answer with JSON so
-        # the SPA can show a readable message instead of choking on a plain-text
-        # "Internal Server Error".
-        log.exception("Unhandled error on %s %s", request.method, request.url.path)
+        # Exception text can contain SQL, credentials, or request-derived data,
+        # so it is never returned to the client. Log a request id instead and
+        # hand the same id back so a report can be correlated with the log.
+        request_id = uuid.uuid4().hex
+        log.error(
+            "Unhandled error on %s %s request_id=%s (cause=%s)",
+            request.method,
+            request.url.path,
+            request_id,
+            type(exc).__name__,
+        )
         return JSONResponse(
-            status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"}
+            status_code=500,
+            content={"detail": "Internal error", "request_id": request_id},
         )
 
     # Mounted last so every /api, /docs and /healthz route keeps precedence.

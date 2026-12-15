@@ -10,6 +10,7 @@ export interface ConnectionFormState {
   endpoint: string
   port: string
   description: string
+  is_public: boolean
   user_name: string
   password: string
   user_description: string
@@ -24,6 +25,7 @@ export const emptyForm: ConnectionFormState = {
   endpoint: '',
   port: '4000',
   description: '',
+  is_public: false,
   user_name: '',
   password: '',
   user_description: '',
@@ -39,6 +41,7 @@ export function connectionToForm(connection: Connection): ConnectionFormState {
     endpoint: connection.endpoint,
     port: String(connection.port),
     description: connection.description ?? '',
+    is_public: connection.is_public,
     user_name: '',
     password: '',
     user_description: '',
@@ -190,6 +193,16 @@ export function ConnectionForm({
             value={value.port}
             onChange={(e) => set('port', e.target.value)}
             required
+          />
+        </label>
+
+        <label className="field" title="A public endpoint is reachable from any region; private endpoints are bound to this site's region.">
+          <span>Public endpoint</span>
+          <input
+            type="checkbox"
+            checked={value.is_public}
+            onChange={(e) => set('is_public', e.target.checked)}
+            style={{ alignSelf: 'flex-start' }}
           />
         </label>
 

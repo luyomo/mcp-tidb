@@ -345,7 +345,10 @@ def _append_resume_answer(
         return
     answer: Any = None
     for entry in resume or []:
-        if str(entry.get("status") or "") == "resolved" and entry.get("payload") is not None:
+        if (
+            str(entry.get("status") or "") == "resolved"
+            and entry.get("payload") is not None
+        ):
             answer = entry.get("payload")
             break
     if answer is None:
@@ -452,7 +455,7 @@ def _run_tool(
     except (KeyError, ValueError, TypeError) as exc:
         return json.dumps({"error": f"Invalid arguments: {exc}"})
     except Exception as exc:  # noqa: BLE001 - surface, never crash the loop
-        log.exception("chat tool %s failed", name)
+        log.error("chat tool %s failed (cause=%s)", name, type(exc).__name__)
         return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
 
 
@@ -580,7 +583,9 @@ def run_agui(
                 if message_id:
                     start["parentMessageId"] = message_id
                 yield _sse(_event("TOOL_CALL_START", **start))
-                yield _sse(_event("TOOL_CALL_ARGS", toolCallId=call_id, delta=args_text))
+                yield _sse(
+                    _event("TOOL_CALL_ARGS", toolCallId=call_id, delta=args_text)
+                )
                 yield _sse(_event("TOOL_CALL_END", toolCallId=call_id))
 
                 if name in CLIENT_TOOLS:
@@ -641,8 +646,8 @@ def run_agui(
         else:
             yield _sse(_event("RUN_FINISHED", threadId=thread_id, runId=run_id))
     except ChatError as exc:
-        log.warning("AG-UI run failed: %s", exc)
+        log.warning("AG-UI run failed (cause=%s)", type(exc).__name__)
         yield _sse(_event("RUN_ERROR", message=str(exc)))
     except Exception as exc:  # noqa: BLE001 - never break the stream
-        log.exception("AG-UI run failed")
+        log.error("AG-UI run failed (cause=%s)", type(exc).__name__)
         yield _sse(_event("RUN_ERROR", message=f"{type(exc).__name__}: {exc}"))

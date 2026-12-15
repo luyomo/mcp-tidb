@@ -3,13 +3,6 @@ import type { AuthProviderProps } from 'react-oidc-context'
 
 const origin = window.location.origin
 
-/**
- * Extra scope that makes the access token usable by the yomo MCP server
- * (its audience mapper attaches `aud=https://mcp.tidbkit.com`). Requested at
- * login so the same token can also unlock credentials via `/api/unlock`.
- */
-const MCP_SCOPE = import.meta.env.VITE_OIDC_MCP_SCOPE ?? 'tidb-mcp:read'
-
 /** sessionStorage key holding the URL to return to after the login redirect. */
 const RETURN_TO_KEY = 'mcp-admin:return-to'
 
@@ -47,7 +40,7 @@ export const oidcConfig: AuthProviderProps = {
   post_logout_redirect_uri:
     import.meta.env.VITE_OIDC_POST_LOGOUT_REDIRECT_URI ?? `${origin}/`,
   response_type: 'code',
-  scope: `openid profile email ${MCP_SCOPE}`,
+  scope: 'openid profile email',
   automaticSilentRenew: true,
   userStore: new WebStorageStateStore({ store: window.localStorage }),
   onSigninCallback: () => {

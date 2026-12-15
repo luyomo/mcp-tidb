@@ -51,6 +51,7 @@ curl -s "https://auth.tidbkit.com/admin/realms/mcp/clients" \
 | Client scopes | `tidb-mcp:read` | default scope on all MCP clients |
 | Client scopes | `tidb-mcp:write` | defined, not assigned |
 | Client scopes | `tidb-mcp:admin` | defined, not assigned |
+| Client scope | `tidb-mcp-unlock` | admin SPA only; adds the internal unlock audience |
 | Authentication flows | `browser-stepup` | bound as the realm **browser flow** |
 | Authentication flows | `google-post-login-otp` | bound as Google IdP **post login flow** |
 | Identity provider | `google` | OIDC social login |
@@ -71,11 +72,18 @@ curl -s "https://auth.tidbkit.com/admin/realms/mcp/clients" \
 | Client ID | `mcp-admin-web` |
 | Access type | public (PKCE `S256`) |
 | Standard flow | enabled |
-| Redirect URIs | `http://localhost:5173/*`, `https://mcp-admin.tidbkit.com/*` |
-| Web origins | `http://localhost:5173`, `https://mcp-admin.tidbkit.com` |
-| Post-logout redirects | `http://localhost:5173/*`, `https://mcp-admin.tidbkit.com/*` |
-| Default scopes | `web-origins acr tidb-mcp:read profile roles basic email` |
-| Custom mapper | `amr` (`oidc-amr-mapper`) |
+| Redirect URIs | `http://localhost:5173/*`, `https://mcp-admin-us-east-1.tidbkit.com/*`, `https://mcp-admin-ap-northeast-1.tidbkit.com/*` |
+| Web origins | `http://localhost:5173`, `https://mcp-admin-us-east-1.tidbkit.com`, `https://mcp-admin-ap-northeast-1.tidbkit.com` |
+| Post-logout redirects | `http://localhost:5173/*`, plus both regional admin hosts |
+| Default scopes | `web-origins acr profile roles basic email tidb-mcp-unlock` |
+| Custom mappers | `amr` (`oidc-amr-mapper`), `auth_time` on access tokens, and the unlock audience mapper |
+
+The admin SPA uses the current origin for redirect and post-logout URLs; do not
+hard-code a regional URL into its frontend build. The admin-client-only
+`tidb-mcp-unlock` audience mapper adds `aud=tidb-mcp-unlock` to its access
+tokens so the backend can forward the user's token to that region's private MCP
+listener. Also ensure its access tokens include numeric `auth_time`, and retain
+the existing `amr` mapper for MFA verification.
 
 **`tidb-mcp-trae`** — the TiDB MCP client for Trae / VS Code.
 
@@ -87,18 +95,21 @@ curl -s "https://auth.tidbkit.com/admin/realms/mcp/clients" \
 | Standard flow | enabled |
 | Redirect URIs | `http://127.0.0.1:*`, `http://localhost:*`, `http://localhost/*`, `http://127.0.0.1/*` |
 | Web origins | `+` |
-| Default scopes | `web-origins acr tidb-mcp:read profile roles basic email` |
-| Custom mapper | `yomo-mcp-resource-audience` (`oidc-audience-mapper`) → adds `aud=https://mcp.tidbkit.com` |
+| Default scopes | `web-origins acr tidb-mcp:read mcp-resource-audience profile roles basic email` |
+| Audience | via the realm default client scope `mcp-resource-audience` (see §3.4) |
 
-> The `yomo-mcp-resource-audience` mapper is what makes the access token carry
-> the MCP resource URL as an audience. It is configured **only** on
-> `tidb-mcp-trae`.
+> MCP clients get their `aud` from the realm-wide default client scope
+> `mcp-resource-audience` (§3.4), not from a per-client mapper, so dynamically
+> registered clients are covered too. MCP clients must not receive
+> `tidb-mcp-unlock`.
 
 ### 3.2 Dynamically registered clients
 
 Four public clients were created through dynamic client registration (MCP OAuth
 flow). They use a UUID as `clientId`, are `localhost` redirect + `standard` flow
-only, and inherit the default `tidb-mcp:read` scope (no custom mappers):
+only, and inherit the realm default scopes `tidb-mcp:read` and
+`mcp-resource-audience` (§3.4, §4.1) — the latter carries the regional audience
+mappers, so DCR tokens get the regional `aud` without any per-client mapper:
 
 | clientId | Name | Redirect URI |
 | :--- | :--- | :--- |
@@ -112,6 +123,49 @@ only, and inherit the default `tidb-mcp:read` scope (no custom mappers):
 `account`, `account-console`, `admin-cli`, `broker`, `realm-management`,
 `security-admin-console`.
 
+### 3.4 Per-region MCP audiences (regional deployment)
+
+Every region serves its own public MCP resource URL (e.g.
+`https://mcp-us-east-1.tidbkit.com` / `https://mcp-ap-northeast-1.tidbkit.com`)
+and sets `YOMO_MCP_AUDIENCE` to that URL. Keycloak must issue access tokens
+whose `aud` contains it, or the region's public verifier rejects every call with
+401. The old `yomo-mcp-resource-audience` mapper pinned
+`aud=https://mcp.tidbkit.com` on `tidb-mcp-trae` **only**, so it never matched
+the regional hostnames and dynamically registered clients got no audience at
+all — every call from Claude Code / Trae returned 401.
+
+**Implemented approach: one realm-wide default client scope.** Create a client
+scope `mcp-resource-audience` that carries one `oidc-audience-mapper` per
+regional resource URL, and add it to the realm's `defaultDefaultClientScopes`
+(§12 scripts this). Because it is a *realm default* scope, every client —
+`tidb-mcp-trae` and each dynamically registered (UUID) MCP client alike —
+receives it automatically, so no per-client mapper is needed. This is what fixes
+the DCR gap: the Allowed Client Scopes policy allows default scopes
+(`allow-default-scopes=true`), so DCR clients inherit `mcp-resource-audience`
+without the scope having to appear in the registration allow-list.
+
+Trade-off: a token then carries the audience of **every** region, so it is valid
+against any region's public listener, not just the one it was issued from. That
+is acceptable here (all regions share one realm and one user base) and is
+strictly better than the previous state, where the audience matched nothing.
+
+**Stricter alternative (per-region scoping).** If tokens must be valid in one
+region only, drop the realm default scope and add a single per-region mapper to
+each MCP client instead. Dynamically registered clients inherit no custom
+mappers and Keycloak's DCR API cannot attach protocol mappers after the fact, so
+each DCR client would need a mapper patched in by an admin — which is why the
+shared default scope is preferred.
+
+MCP clients must never receive `tidb-mcp-unlock`: that scope stays a
+client-specific default on `mcp-admin-web` and is never a realm default (§4.1).
+
+The legacy hostname `tidb-mcp-<region>.tidbkit.com` stays routed through
+`extra_hostnames`, but must be served with the **same** resource URL the client
+uses: either keep it as `YOMO_MCP_RESOURCE_URL` until clients migrate, or add a
+matching audience mapper and update the metadata. Never serve it with
+`/.well-known/oauth-protected-resource` naming a different host than the one
+the client reached.
+
 ---
 
 ## 4. Client scopes
@@ -123,10 +177,18 @@ only, and inherit the default `tidb-mcp:read` scope (no custom mappers):
 | `tidb-mcp:read` | openid-connect | yes | none | yes (all MCP clients) |
 | `tidb-mcp:write` | openid-connect | yes | none | no |
 | `tidb-mcp:admin` | openid-connect | yes | none | no |
+| `mcp-resource-audience` | openid-connect | no | one `oidc-audience-mapper` per regional MCP resource URL | yes (realm-wide, §3.4) |
+| `tidb-mcp-unlock` | openid-connect | yes | audience mapper for `tidb-mcp-unlock` | admin SPA only |
 
-`tidb-mcp:read` is also listed in the realm's
-`defaultDefaultClientScopes`, so any newly registered client receives it
-automatically.
+`tidb-mcp:read` and `mcp-resource-audience` are also listed in the realm's
+`defaultDefaultClientScopes`, so any newly registered client receives them
+automatically. `mcp-resource-audience` is a pure audience container (it is not
+added to the token's `scope` claim).
+
+`tidb-mcp-unlock` must not be a realm default scope or be allowed by dynamic
+client registration. Attach it only to `mcp-admin-web` (as a client-specific
+default scope or mapper). The SPA requests ordinary `openid profile email`
+scopes; the dedicated audience is added by the admin-client mapper.
 
 > `tidb-mcp:write` and `tidb-mcp:admin` are defined but not currently attached
 > to any client. They appear to be reserved for finer-grained access.
@@ -203,6 +265,10 @@ TOTP step is enforced after Google login.
 | `directGrantFlow` | `direct grant` (default) |
 | `clientAuthenticationFlow` | `clients` (default) |
 
+Admin browser logins must continue to require OTP. The admin access token must
+carry both the unlock audience and the `amr`/`auth_time` claims; the MCP's
+internal listener enforces OTP and a maximum authentication age independently.
+
 Realm `attributes` of note:
 
 | Attribute | Value |
@@ -261,9 +327,14 @@ No custom realm roles beyond the auto-created defaults.
 
 - The realm-wide **browser flow is customized** (`browser-stepup`); the built-in
   `browser` flow is left untouched.
-- **Audience binding** (`aud=https://mcp.tidbkit.com`) is implemented per-client
-  via the `yomo-mcp-resource-audience` mapper, currently only on
-  `tidb-mcp-trae`. The `tidb-mcp:read` scope itself has no mappers.
+- **Audience binding** is realm-wide: the `mcp-resource-audience` default client
+  scope carries one audience mapper per regional MCP resource URL
+  (`https://mcp-us-east-1.tidbkit.com`, `https://mcp-ap-northeast-1.tidbkit.com`),
+  so every MCP client — `tidb-mcp-trae` and each dynamically registered client —
+  receives the regional `aud`. The legacy per-client
+  `yomo-mcp-resource-audience` mapper (`aud=https://mcp.tidbkit.com`) is
+  superseded. The admin-only `tidb-mcp-unlock` audience stays a client-specific
+  scope on `mcp-admin-web`; the `tidb-mcp:read` scope itself has no mappers.
 - `tidb-mcp:write` and `tidb-mcp:admin` scopes exist but are unused.
 - The realm relies on **Google federation + TOTP**; there is no local password
   registration (`registrationAllowed=false`).
@@ -384,16 +455,65 @@ JSON
 
 # --- 2. Client scopes --------------------------------------------------------
 echo ">> Creating client scopes ..."
-for S in "tidb-mcp:read" "tidb-mcp:write" "tidb-mcp:admin"; do
+for S in "tidb-mcp:read" "tidb-mcp:write" "tidb-mcp:admin" "tidb-mcp-unlock"; do
   api -X POST "$KC_URL/admin/realms/$REALM/client-scopes" -d @- <<JSON
 {"name": "$S", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"}}
 JSON
 done
 
+# Region-wide MCP audience scope (§3.4): a realm *default* client scope carrying
+# one audience mapper per regional resource URL, so every client (incl. each
+# dynamically registered one) gets the regional `aud` without a per-client mapper.
+api -X POST "$KC_URL/admin/realms/$REALM/client-scopes" -d @- <<'JSON'
+{"name": "mcp-resource-audience", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "false"}}
+JSON
+AUD_SCOPE_ID=$(api "$KC_URL/admin/realms/$REALM/client-scopes?name=mcp-resource-audience" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+for REGION in "us-east-1" "ap-northeast-1"; do
+  api -X POST "$KC_URL/admin/realms/$REALM/client-scopes/$AUD_SCOPE_ID/protocol-mappers/models" -d @- <<JSON
+{
+  "name": "mcp-resource-audience-$REGION",
+  "protocol": "openid-connect",
+  "protocolMapper": "oidc-audience-mapper",
+  "config": {
+    "included.custom.audience": "https://mcp-$REGION.tidbkit.com",
+    "id.token.claim": "false",
+    "access.token.claim": "true",
+    "introspection.token.claim": "true",
+    "userinfo.token.claim": "false"
+  }
+}
+JSON
+done
+
+# Give only the admin SPA's client-specific scope the unlock audience.
+UNLOCK_SCOPE_ID=$(api "$KC_URL/admin/realms/$REALM/client-scopes?name=tidb-mcp-unlock" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+api -X POST "$KC_URL/admin/realms/$REALM/client-scopes/$UNLOCK_SCOPE_ID/protocol-mappers/models" -d @- <<'JSON'
+{
+  "name": "tidb-mcp-unlock-audience",
+  "protocol": "openid-connect",
+  "protocolMapper": "oidc-audience-mapper",
+  "config": {
+    "included.custom.audience": "tidb-mcp-unlock",
+    "id.token.claim": "false",
+    "access.token.claim": "true",
+    "introspection.token.claim": "true",
+    "userinfo.token.claim": "false"
+  }
+}
+JSON
+
 # Make tidb-mcp:read a realm-wide default scope (added on top of the built-ins).
 READ_ID=$(api "$KC_URL/admin/realms/$REALM/client-scopes?name=tidb-mcp%3Aread" \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
 api -X PUT "$KC_URL/admin/realms/$REALM/default-default-client-scopes/$READ_ID"
+
+# Make the regional MCP audience scope a realm default too, so all clients --
+# including dynamically registered ones -- receive the regional `aud`. It is not
+# added to the DCR allow-list; the Allowed Client Scopes policy grants realm
+# defaults (allow-default-scopes=true), which covers dynamically registered clients.
+api -X PUT "$KC_URL/admin/realms/$REALM/default-default-client-scopes/$AUD_SCOPE_ID"
 
 # --- 3. Clients --------------------------------------------------------------
 echo ">> Creating client mcp-admin-web ..."
@@ -404,15 +524,15 @@ api -X POST "$KC_URL/admin/realms/$REALM/clients" -d @- <<'JSON'
   "standardFlowEnabled": true,
   "directAccessGrantsEnabled": false,
   "serviceAccountsEnabled": false,
-  "redirectUris": ["http://localhost:5173/*", "https://mcp-admin.tidbkit.com/*"],
-  "webOrigins": ["http://localhost:5173", "https://mcp-admin.tidbkit.com"],
+  "redirectUris": ["http://localhost:5173/*", "https://mcp-admin-us-east-1.tidbkit.com/*", "https://mcp-admin-ap-northeast-1.tidbkit.com/*"],
+  "webOrigins": ["http://localhost:5173", "https://mcp-admin-us-east-1.tidbkit.com", "https://mcp-admin-ap-northeast-1.tidbkit.com"],
   "attributes": {
     "pkce.code.challenge.method": "S256",
-    "post.logout.redirect.uris": "http://localhost:5173/*##https://mcp-admin.tidbkit.com/*",
+    "post.logout.redirect.uris": "http://localhost:5173/*##https://mcp-admin-us-east-1.tidbkit.com/*##https://mcp-admin-ap-northeast-1.tidbkit.com/*",
     "logout.confirmation.enabled": "false",
     "display.on.consent.screen": "false"
   },
-  "defaultClientScopes": ["web-origins", "acr", "tidb-mcp:read", "profile", "roles", "basic", "email"]
+  "defaultClientScopes": ["web-origins", "acr", "profile", "roles", "basic", "email", "tidb-mcp-unlock"]
 }
 JSON
 api -X POST "$KC_URL/admin/realms/$REALM/clients/$(client_id mcp-admin-web)/protocol-mappers/models" -d @- <<'JSON'
@@ -421,6 +541,22 @@ api -X POST "$KC_URL/admin/realms/$REALM/clients/$(client_id mcp-admin-web)/prot
   "protocol": "openid-connect",
   "protocolMapper": "oidc-amr-mapper",
   "config": {"id.token.claim": "false", "lightweight.claim": "false", "access.token.claim": "true", "introspection.token.claim": "true", "userinfo.token.claim": "false"}
+}
+JSON
+api -X POST "$KC_URL/admin/realms/$REALM/clients/$(client_id mcp-admin-web)/protocol-mappers/models" -d @- <<'JSON'
+{
+  "name": "auth_time",
+  "protocol": "openid-connect",
+  "protocolMapper": "oidc-usersessionmodel-note-mapper",
+  "config": {
+    "user.session.note": "AUTH_TIME",
+    "claim.name": "auth_time",
+    "jsonType.label": "long",
+    "id.token.claim": "true",
+    "access.token.claim": "true",
+    "introspection.token.claim": "true",
+    "userinfo.token.claim": "false"
+  }
 }
 JSON
 
@@ -440,17 +576,12 @@ api -X POST "$KC_URL/admin/realms/$REALM/clients" -d @- <<'JSON'
     "oauth2.device.authorization.grant.enabled": "true",
     "post.logout.redirect.uris": "+"
   },
-  "defaultClientScopes": ["web-origins", "acr", "tidb-mcp:read", "profile", "roles", "basic", "email"]
+  "defaultClientScopes": ["web-origins", "acr", "tidb-mcp:read", "mcp-resource-audience", "profile", "roles", "basic", "email"]
 }
 JSON
-api -X POST "$KC_URL/admin/realms/$REALM/clients/$(client_id tidb-mcp-trae)/protocol-mappers/models" -d @- <<'JSON'
-{
-  "name": "yomo-mcp-resource-audience",
-  "protocol": "openid-connect",
-  "protocolMapper": "oidc-audience-mapper",
-  "config": {"id.token.claim": "false", "lightweight.claim": "false", "introspection.token.claim": "true", "access.token.claim": "true", "included.custom.audience": "https://mcp.tidbkit.com", "userinfo.token.claim": "false"}
-}
-JSON
+# No per-client audience mapper: the regional `aud` comes from the realm default
+# scope `mcp-resource-audience` (created in section 2), so dynamically registered
+# clients inherit it too. See §3.4.
 
 # --- 4. Authentication flows -------------------------------------------------
 echo ">> Creating authentication flows ..."
@@ -522,6 +653,12 @@ JSON
 
 # --- 6. Client registration policy: Allowed Client Scopes --------------------
 echo ">> Creating client registration policy ..."
+# allow-default-scopes=true is what lets dynamically registered clients inherit
+# the realm defaults (tidb-mcp:read and, crucially, mcp-resource-audience with
+# its regional audience mappers -- see §3.4). Those defaults are deliberately
+# NOT repeated in allowed-client-scopes: that list only governs scopes a client
+# may *request*, and adding mcp-resource-audience there is unnecessary. Never add
+# tidb-mcp-unlock here.
 RID="$(realm_id)"
 for SUB in anonymous authenticated; do
   api -X POST "$KC_URL/admin/realms/$REALM/components" -d @- <<JSON
@@ -544,7 +681,13 @@ After the script completes, finish the remaining manual steps:
 1. **Re-enroll the user.** Log in through Google once so Keycloak imports
    `syunka.tyo@gmail.com` and the federated identity; then set up TOTP in the
    account console.
-2. **Assign `tidb-mcp:read` to `mcp-admin-web`** if it is missing (the script
-   already sets it as a default scope, so it is normally inherited).
+2. **Verify the admin-only unlock mapper and numeric `auth_time` claim** on the
+   `mcp-admin-web` access token. Never add `tidb-mcp-unlock` to realm defaults
+   or the dynamic-registration allowed scopes.
 3. **Register the MCP clients** (`tidb-mcp-trae` is created by the script; the
    UUID clients are created on demand by the MCP dynamic client registration).
+4. **Verify the regional audience on an MCP token** (§3.4 acceptance). Decode a
+   `tidb-mcp-trae` token and one from a dynamically registered (UUID) client and
+   confirm both carry `"aud": [..., "https://mcp-<region>.tidbkit.com"]`. Then
+   hit that region's `/.well-known/oauth-protected-resource` and confirm it names
+   the same host the client used.

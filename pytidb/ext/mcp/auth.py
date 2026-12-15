@@ -142,12 +142,14 @@ class OIDCTokenVerifier:
         discovery_url: str,
         *,
         audience: str | None = None,
+        reject_audience: str | None = None,
         algorithms: Sequence[str] | None = None,
         leeway: int = 60,
         timeout: float = 10.0,
     ) -> None:
         self.discovery_url = discovery_url
         self.audience = audience
+        self.reject_audience = reject_audience
         self._algorithms = list(algorithms) if algorithms else ["RS256"]
         self._leeway = leeway
         self._timeout = timeout
@@ -190,7 +192,7 @@ class OIDCTokenVerifier:
             # JWKS lookup and signature checks are blocking; keep them off the loop.
             return await anyio.to_thread.run_sync(self._verify, token)
         except Exception as exc:
-            log.warning("Rejected token: %s", exc)
+            log.warning("Rejected token (cause=%s)", type(exc).__name__)
             return None
 
     def _verify(self, token: str) -> AccessToken | None:
@@ -206,6 +208,18 @@ class OIDCTokenVerifier:
             leeway=self._leeway,
             options={"verify_aud": self.audience is not None},
         )
+        if self.reject_audience:
+            audiences = claims.get("aud", [])
+            if isinstance(audiences, str):
+                audiences = [audiences]
+            # Reject a token that carries the internal audience at all, not just
+            # one whose *only* audience is internal: an admin SPA token also
+            # carries e.g. "account", so `aud == {unlock}` would let it through
+            # when YOMO_MCP_AUDIENCE (and therefore verify_aud) is unset.
+            if self.reject_audience in audiences:
+                raise jwt.InvalidAudienceError(
+                    "token carries the internal unlock audience"
+                )
         return AccessToken(
             token=token,
             client_id=_client_id(claims),

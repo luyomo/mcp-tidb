@@ -1,0 +1,668 @@
+{
+  "$schema_version": "1.0",
+  "review": {
+    "id": "regional-deployment-2026-12-15",
+    "spec": "docs/design/regional-deployment.md",
+    "repository": "tidb-mcp",
+    "base_commit": "6913692",
+    "scope": "uncommitted working tree on main (git diff HEAD + untracked deploy/, admin-web/Dockerfile, .dockerignore)",
+    "reviewed_at": "2026-12-15",
+    "reviewer": "Claude Code",
+    "verdict": "approved_with_followups"
+  },
+  "summary": {
+    "counts": {
+      "high": 4,
+      "medium": 8,
+      "low": 5
+    },
+    "spec_compliance": {
+      "M1 two listeners": "done (see R02, R08)",
+      "M2 internal auth": "done (see R13)",
+      "M3 region binding": "done (see R03)",
+      "M4 wait clamp": "done",
+      "M5 logging": "done (see R15)",
+      "M6 HPKE": "not started (phase 2, expected)",
+      "A1 single regional MCP": "done",
+      "A2 region": "done",
+      "A3 token handling": "done (see R09)",
+      "A4 per-region secrets": "documented",
+      "A5 one container": "done (see R17)",
+      "F1-F3 frontend": "done (F3 see R09)",
+      "K1-K4 keycloak": "partly (see R10)",
+      "T1-T3 terraform": "done (see R04, R10)",
+      "T4 meta DB endpoint": "done but broken (see R01)"
+    }
+  },
+  "instructions_for_implementer": [
+    "Round 3: only R21 is open (docs/script change in docs/keycloak-mcp-realm.md and the README rollout order). R11 awaits the maintainer.",
+    "After fixing set status to fixed and write resolution; leave review_2/review_3 untouched.",
+    "Keep this file valid JSON; append results to implementer_report.round_3.",
+    "Do not commit secrets, terraform.tfvars, or .env files."
+  ],
+  "implementer_report": {
+    "implemented_at": "2026-12-15",
+    "summary": "All high/medium findings fixed except R11 (scope/process decision, needs_discussion). Security-critical behavior is covered by a new DB-free unit test module; terraform validate passes for both regions.",
+    "findings_fixed": 16,
+    "findings_needs_discussion": 1,
+    "findings_wont_fix": 0,
+    "tests": {
+      "command": "PYTHONPATH=$(pwd) uv run python -m pytest tests -q -rfE",
+      "result": "6 failed, 130 passed, 7 skipped, 5 warnings, 13 errors in 517.91s",
+      "new_module": {
+        "path": "tests/test_regional_deployment.py",
+        "tests": 34,
+        "result": "all passed"
+      },
+      "notes": "Every failure/error is environment-related (missing JINA_AI_API_KEY / OPENAI_API_KEY, hybrid-search embedding errors), not caused by the changes. The new tests/test_regional_deployment.py (34 tests) covers the section 9 security-critical items and passes in isolation without a live TiDB or AWS.",
+      "coverage": [
+        "public listener 404 on /unlock, /unlock-status, /test-connection, /lock",
+        "public verifier rejects an unlock-audience token (aud=[tidb-mcp-unlock, account]) and accepts an MCP-client token",
+        "internal verifier audience/amr/auth_time rules (401 no-token/wrong-aud, 403 no-otp/stale, success)",
+        "/lock 200 without MFA or freshness; /test-connection 403 without MFA, 400 for port 22 and 169.254.169.254",
+        "MetaStore region clause present/absent; deployment_info mismatch aborts app_lifespan",
+        "configure_internal_listener validation (port, region, audience)",
+        "admin token_satisfies_mfa / get_subject_fresh_mfa (MFA_REQUIRED_CODE, AUTH_TOO_OLD_CODE, success) and MCP_ADMIN_AUDIENCE load"
+      ]
+    },
+    "terraform_validate": {
+      "command": "terraform init -backend=false -input=false && terraform validate",
+      "us-east-1": "Success! The configuration is valid.",
+      "ap-northeast-1": "Success! The configuration is valid.",
+      "ci": ".github/workflows/terraform.yml runs terraform validate for both envs (matrix: us-east-1, ap-northeast-1)."
+    },
+    "not_verifiable_here": [
+      "R02 acceptance (healthz latency under a blackholed probe) and R08 acceptance (SIGTERM exit code 0) need a Docker/AWS run; the code paths are implemented but were not exercised end-to-end in this environment."
+    ],
+    "round_2": {
+      "implemented_at": "2026-12-15",
+      "summary": "Fixed all six reopened/new findings (R18 high, R07, R08, R10, R19, R20). R18 (the deploy blocker) was the _NoSignalServer.capture_signals override returning None instead of a context manager; it now returns contextlib.nullcontext(), and a new test actually starts run_regional_http_servers on ephemeral ports, hits both listeners, sends SIGTERM and asserts a clean return. review_2 blocks were left untouched.",
+      "findings_fixed": [
+        "R18",
+        "R07",
+        "R08",
+        "R10",
+        "R19",
+        "R20"
+      ],
+      "files_changed": [
+        "pytidb/ext/mcp/server.py (R18: capture_signals returns contextlib.nullcontext(); R20: _probe_target_error resolves DNS via socket.getaddrinfo and lock_route distinguishes None from [])",
+        "docker-compose.yml (R19: internal listener bound to 127.0.0.1:18084:8081)",
+        "docs/keycloak-mcp-realm.md (R10: realm default client scope mcp-resource-audience with per-region audience mappers; bootstrap script and sections 3.2/3.4/4.1/11 updated, legacy aud mapper removed)",
+        "tests/test_regional_deployment.py (round-2 tests for R18/R08/R07/R10/R19/R20)"
+      ],
+      "tests": {
+        "command": "PYTHONPATH=$(pwd) uv run python -m pytest tests/test_regional_deployment.py -q -rfE",
+        "result": "45 passed in 1.60s",
+        "notes": "The R18/R08 test starts run_regional_http_servers for real (uvicorn on ephemeral ports), gets 200 from the internal /healthz and from the public port, sends SIGTERM and asserts the coroutine returns with no exception."
+      },
+      "terraform_validate": {
+        "command": "terraform -chdir=deploy/terraform/envs/<env> fmt -check -recursive && terraform -chdir=deploy/terraform/envs/<env> validate",
+        "us-east-1": "fmt clean; Success! The configuration is valid.",
+        "ap-northeast-1": "fmt clean; Success! The configuration is valid."
+      },
+      "not_verifiable_here": [
+        "docker compose up and the ECS container exit-code-0 run, plus the live-realm check that a dynamically registered client's token carries the regional aud, still need a real environment; the code paths and docs are in place and unit-tested."
+      ]
+    }
+  },
+  "findings": [
+    {
+      "id": "R11",
+      "severity": "medium",
+      "category": "scope",
+      "area": "all",
+      "title": "An unrelated API-keys feature is mixed into the regional change",
+      "file": "pytidb/ext/mcp/store.py",
+      "line": 836,
+      "also_in": [
+        "pytidb/ext/mcp/crypto.py",
+        "docs/ddl/yomo_mcp_meta.sql (api_keys)",
+        "admin-web/backend/app/routes/api_keys.py",
+        "admin-web/frontend/src/components/ApiKeyPanel.tsx"
+      ],
+      "problem": "The api_keys table, the AAD scheme, the routes, the UI and the rotation and passphrase-change handling are not part of the spec. Bundled with this change, review and rollback get harder, and the new DDL ships with the regional migration.",
+      "failure_scenario": "Rolling back the regional change also removes API keys (or the reverse).",
+      "fix": "Split it into its own commit or PR with its own tests and spec section. Keep this change limited to the spec.",
+      "acceptance": "The git history has separate commits: regional deployment and API keys.",
+      "status": "needs_discussion",
+      "resolution": "The api_keys table/routes/UI/crypto are still present and working and were not removed; splitting them into a separate commit or PR is a repository-process decision for the maintainer (and would change git history), so this is left as needs_discussion rather than an autonomous code change.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "needs_discussion",
+        "note": "Agreed this is the maintainer's decision. Reviewer recommendation: commit API keys as a separate commit before or after the regional commit; no history rewrite is needed because nothing is committed yet."
+      },
+      "review_3": {
+        "verdict": "needs_discussion",
+        "note": "Unchanged; maintainer decision. Recommend committing API keys as a separate commit."
+      }
+    },
+    {
+      "id": "R21",
+      "severity": "medium",
+      "category": "rollout",
+      "area": "keycloak",
+      "verdict": "CONFIRMED",
+      "title": "Keycloak audience change does not migrate existing clients or the legacy audience",
+      "file": "docs/keycloak-mcp-realm.md",
+      "line": 472,
+      "also_in": [
+        "deploy/terraform/envs/us-east-1/terraform.tfvars (live: YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com)"
+      ],
+      "spec_ref": "K1, §6 Migration",
+      "problem": "(1) Realm default-default client scopes apply only to clients created afterwards. The four existing dynamically registered clients (including the current Claude Code / Trae registrations) will not get mcp-resource-audience, so their tokens carry no regional aud and get 401 on mcp-<region>. (2) The doc says the legacy yomo-mcp-resource-audience mapper (aud=https://mcp.tidbkit.com) is superseded, but the live deployments still verify that audience: jay-ws (mcp.tidbkit.com) and the running us-east-1 ECS task (YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com). Removing it before those move breaks them.",
+      "failure_scenario": "Apply the new realm script: Claude Code's existing tidb-mcp-use1 connection starts failing with 401, and new registrations work only against mcp-<region> hosts.",
+      "fix": "In the doc and script: add an explicit step that attaches mcp-resource-audience as a default scope to every existing client (loop over clients from the admin API, or document re-registration). Keep an https://mcp.tidbkit.com mapper (in mcp-resource-audience or the legacy one) until jay-ws and the live us-east-1 task have switched YOMO_MCP_AUDIENCE, and list its removal as the last rollout step in the README.",
+      "acceptance": "After running the documented steps on the realm, a token from an already-registered DCR client contains both regional audiences and (during migration) https://mcp.tidbkit.com.",
+      "status": "open",
+      "resolution": null,
+      "pre_existing": false
+    },
+    {
+      "id": "R01",
+      "severity": "high",
+      "category": "correctness",
+      "area": "terraform",
+      "title": "TIDB_HOST is overwritten with the VPC endpoint DNS name, which disables TLS to TiDB Cloud",
+      "file": "deploy/terraform/envs/us-east-1/main.tf",
+      "line": 122,
+      "also_in": [
+        "deploy/terraform/envs/ap-northeast-1/main.tf:122",
+        "deploy/terraform/modules/mcp-network/outputs.tf:29"
+      ],
+      "spec_ref": "T4, A4",
+      "problem": "For services with meta_db_client = true, TIDB_HOST is set to aws_vpc_endpoint.dns_entry[0].dns_name (vpce-xxxx.vpce-svc-xxxx.<region>.vpce.amazonaws.com). pytidb only turns on TLS when the host matches TIDB_SERVERLESS_HOST_PATTERN (gateway01.*.tidbcloud.com, pytidb/utils.py:14 and :71). TiDB Cloud Starter requires TLS, and its certificate would not match the vpce name anyway. The value also silently replaces any TIDB_HOST the operator set.",
+      "failure_scenario": "Set meta_db_endpoint_service_name and apply: the MCP and admin tasks connect to the vpce name without TLS, TiDB Cloud rejects the connection, and both services fail at startup.",
+      "fix": "Do not inject TIDB_HOST from the endpoint. Require the operator to set TIDB_HOST to the TiDB Cloud private hostname shown in the console (e.g. gateway01.privatelink.<region>.prod.aws.tidbcloud.com), with private_dns_enabled = true. Keep meta_db_endpoint_dns only as a diagnostic output, and document this in README step 3.",
+      "acceptance": "terraform plan shows the TIDB_HOST from tfvars unchanged. With the endpoint in place, the MCP task connects to the meta DB over TLS (SELECT CONNECTION_ID() works through the private endpoint).",
+      "status": "fixed",
+      "resolution": "Removed the VPC-endpoint TIDB_HOST injection from both envs' main.tf (see the comment at us-east-1/main.tf:119); TIDB_HOST now comes from tfvars unchanged and meta_db_endpoint_dns is a diagnostic-only output, documented in the terraform README step 3. terraform validate passes for both envs and no TIDB_HOST override remains in the plan.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified",
+        "note": "TIDB_HOST injection removed in both envs; tfvars examples use gateway01.privatelink.<region>... which matches TIDB_SERVERLESS_HOST_PATTERN, so TLS is on."
+      }
+    },
+    {
+      "id": "R02",
+      "severity": "high",
+      "category": "correctness",
+      "area": "mcp-server",
+      "title": "Blocking DB calls inside async internal routes freeze the whole process, public MCP included",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 572,
+      "also_in": [
+        "pytidb/ext/mcp/server.py:610",
+        "pytidb/ext/mcp/server.py (unlock_route: connect_meta_client / meta.unlock)"
+      ],
+      "spec_ref": "M1",
+      "problem": "test_connection_route and unlock_route are `async def` but call the synchronous TiDBClient.connect / connect_meta_client / MetaStore.unlock directly. The public and internal uvicorn servers share one event loop (run_regional_http_servers), so every in-flight /mcp request stalls until the call returns. /test-connection takes any caller-supplied host and port and sets no connect timeout. An unreachable host holds the loop for the driver's full TCP timeout.",
+      "failure_scenario": "An admin user tests a connection to a firewalled endpoint: for 10 s or more, all MCP tool calls and unlock polling in that region hang.",
+      "fix": "Run the blocking work in a worker thread (await anyio.to_thread.run_sync(...)) for /unlock, /test-connection and the meta store calls. Pass an explicit connect timeout (e.g. 5 s) to the probe. Optionally limit probe ports to the TiDB/MySQL ports you support (4000, 3306).",
+      "acceptance": "A test that calls /test-connection against a blackholed address while concurrently calling a fast route (e.g. /healthz) shows /healthz still answering within 100 ms.",
+      "status": "fixed",
+      "resolution": "The blocking driver work now runs via anyio.to_thread.run_sync in unlock_route, lock_route and test_connection_route (server.py:457/611/751), the probe uses an explicit 5 s connect timeout (TEST_CONNECTION_CONNECT_TIMEOUT) and ports are limited to {4000, 3306} (server.py:74). tests/test_regional_deployment.py asserts the port allow-list and the _probe_target_error reject/accept cases; the concurrent healthz latency check needs a container run.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified",
+        "note": "unlock/lock/test-connection run the driver via anyio.to_thread.run_sync; probe passes connect_args connect_timeout=5 (accepted by TiDBClient.connect -> create_engine). Concurrency latency not measured."
+      }
+    },
+    {
+      "id": "R03",
+      "severity": "high",
+      "category": "data-migration",
+      "area": "meta-db",
+      "title": "Existing connections get region='' and vanish from MCP and admin once the region filter is on",
+      "file": "docs/ddl/yomo_mcp_meta.sql",
+      "line": 58,
+      "also_in": [
+        "pytidb/ext/mcp/store.py (every region_clause)"
+      ],
+      "spec_ref": "§6 Migration (ap-northeast-1 keeps its meta DB)",
+      "problem": "The upgrade note adds connections.region with DEFAULT '' and is_public 0. Every MetaStore query now adds `AND (region = :region OR is_public = 1)`, so the pre-existing rows in the Tokyo meta DB match nothing. list_db_info, unlock, resolve and the admin key list all come back empty, and nothing in the change or docs backfills the column.",
+      "failure_scenario": "Upgrade Tokyo in place as the spec's migration table says: users see no connections and cannot unlock.",
+      "fix": "Add the backfill to the DDL upgrade note and the README rollout: `UPDATE connections SET region = '<region>' WHERE region = '';` (run once per regional DB, after inserting deployment_info). Optionally make startup log a warning with the count of rows where region = ''.",
+      "acceptance": "After running the documented upgrade on a copy of the Tokyo meta DB, list_db_info returns the same profiles as before the upgrade.",
+      "status": "fixed",
+      "resolution": "Added the backfill to the DDL upgrade note (docs/ddl/yomo_mcp_meta.sql:166, UPDATE connections SET region = '<region>' WHERE region = '') and to the README rollout order; MetaStore keeps the (region = :region OR is_public = 1) filter, covered by the region-clause unit test in tests/test_regional_deployment.py.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified",
+        "note": "Backfill UPDATE documented in the DDL upgrade note and README rollout."
+      }
+    },
+    {
+      "id": "R04",
+      "severity": "high",
+      "category": "regression",
+      "area": "terraform",
+      "title": "The default container health check now applies to every service and will kill the live us-east-1 MCP task",
+      "file": "deploy/terraform/modules/mcp-service/main.tf",
+      "line": 16,
+      "also_in": [
+        "deploy/terraform/modules/mcp-service/main.tf:171"
+      ],
+      "spec_ref": "T1 (\"Health check: when set ...\")",
+      "problem": "health_check_command used to be opt-in. Now every service gets `python -c urlopen(http://127.0.0.1:<port>/healthz)`, with the port falling back to container_port. The image deployed today (emaxchou/tidb-mcp:v0.0.1) has no /healthz on 8080 and no internal port. The next apply with the current terraform.tfvars therefore marks the task UNHEALTHY, and ECS replaces it in a loop, clearing the RAM unlock state each time. Any future service without /healthz breaks the same way.",
+      "failure_scenario": "terraform apply in envs/us-east-1 with today's tfvars: the tidb-mcp service never stabilizes.",
+      "fix": "Keep the default only when internal_port is set (or behind an explicit `health_check_path` variable). Otherwise leave healthCheck unset, as before. Document that the new image must be deployed before turning the health check on.",
+      "acceptance": "terraform plan against today's us-east-1 tfvars shows no healthCheck added to the tidb-mcp task definition.",
+      "status": "fixed",
+      "resolution": "mcp-service now enables the health check only when health_check_command is set or internal_port is set (use_health_check, main.tf:21), so today's us-east-1 tfvars (no internal port) adds no healthCheck to the tidb-mcp task. terraform validate passes for both envs.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified",
+        "note": "use_health_check is true only with health_check_command or internal_port; today's us-east-1 tfvars gets no healthCheck."
+      }
+    },
+    {
+      "id": "R18",
+      "severity": "high",
+      "category": "correctness",
+      "area": "mcp-server",
+      "verdict": "CONFIRMED",
+      "title": "_NoSignalServer.capture_signals returns None, so the regional MCP server crashes at startup",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 1110,
+      "also_in": [],
+      "spec_ref": "M1 (regression from the R08 fix)",
+      "problem": "uvicorn 0.34 (installed) runs `with self.capture_signals(): await self._serve()`. The override returns None instead of a context manager, so both servers raise TypeError immediately and the process exits whenever YOMO_MCP_INTERNAL_PORT is non-zero, which is the default.",
+      "failure_scenario": "Reviewer reproduced on jay-ws with the repo venv: a uvicorn.Server subclass with this override -> TypeError: 'NoneType' object does not support the context manager protocol. In ECS or docker compose the MCP container would crash-loop.",
+      "fix": "Return a no-op context manager instead, e.g. decorate it with @contextlib.contextmanager and `yield`, or `return contextlib.nullcontext()`. Add a test that starts run_regional_http_servers on ephemeral ports, hits /healthz and the public port, then sends SIGTERM (or calls the shutdown handler) and asserts a clean return.",
+      "acceptance": "A new test starts both listeners, gets 503/200 from /healthz and a response from the public port, and the coroutine returns without an exception after a shutdown request. `python -m pytidb.ext.mcp` with the regional env stays up.",
+      "status": "fixed",
+      "resolution": "_NoSignalServer.capture_signals now returns contextlib.nullcontext() instead of None, so the `with self.capture_signals():` block uvicorn 0.34 runs no longer raises TypeError at startup. tests/test_regional_deployment.py starts run_regional_http_servers on ephemeral ports, gets 200 from the internal /healthz and the public port, sends SIGTERM, and asserts the coroutine returns with no exception; a second test asserts uvicorn's serve() still uses capture_signals as a context manager.",
+      "pre_existing": false,
+      "review_3": {
+        "verdict": "verified",
+        "note": "capture_signals returns contextlib.nullcontext(). Reviewer ran run_regional_http_servers in a real process on jay-ws: internal /healthz 200, public 200, real SIGTERM -> coroutine returned, exit code 0."
+      }
+    },
+    {
+      "id": "R05",
+      "severity": "medium",
+      "category": "security",
+      "area": "mcp-server",
+      "title": "/test-connection lets any unlock-audience token probe arbitrary hosts and ports inside the VPC",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 572,
+      "spec_ref": "M2 (\"/test-connection MAY skip MFA/freshness\")",
+      "problem": "The route needs only a valid unlock-audience token: no MFA, no freshness, no ownership. It then connects from inside the VPC to any endpoint:port the caller supplies, and reports success or failure. That makes it a port and credential probe against VPC-internal resources (the meta DB private endpoint, peered VPCs).",
+      "failure_scenario": "A stolen admin access token is replayed through the admin /api/connections/test to enumerate reachable hosts and ports in the region.",
+      "fix": "Require MFA on /api/connections/test and on the MCP route (freshness can stay optional). Restrict the port to an allow-list. Reject hosts that resolve to the meta DB endpoint, link-local or loopback addresses. Rate-limit per sub.",
+      "acceptance": "Unit tests: port 22 → 400; 169.254.169.254 → 400; token without otp in amr → 403.",
+      "status": "fixed",
+      "resolution": "/test-connection and the admin test routes now require MFA (amr), reject ports outside {4000, 3306}, and reject link-local/loopback and the meta-DB endpoint host via _probe_target_error. tests/test_regional_deployment.py asserts port 22 to 400, 169.254.169.254 to 400, and a token without otp in amr to 403.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "also_in": [],
+      "review_2": {
+        "verdict": "verified",
+        "note": "MFA required, port allow-list {4000,3306}, literal loopback/link-local IPs refused, per-sub rate limit. Residual risk (DNS names are not resolved before the check) recorded as R20."
+      }
+    },
+    {
+      "id": "R06",
+      "severity": "medium",
+      "category": "regression",
+      "area": "mcp-server+admin+frontend",
+      "title": "User-initiated lock was removed; passphrase change or reset no longer clears unlocked keys",
+      "file": "admin-web/backend/app/routes/connections.py",
+      "line": 332,
+      "also_in": [
+        "pytidb/ext/mcp/server.py (old /lock route deleted)",
+        "admin-web/frontend/src/components/UnlockPanel.tsx"
+      ],
+      "spec_ref": "Gap in spec §3 M1: /lock was not listed for the internal listener (reviewer's omission)",
+      "problem": "POST /lock (MCP), /api/lock (admin), the Lock buttons and _mcp_lock_all after passphrase change/reset were all deleted. Users can't revoke an unlock before its TTL. After a reset, keys unlocked with TTL 'forever' stay in RAM until the process restarts. resolve() relocks lazily on a decrypt failure, but nothing proactive remains.",
+      "failure_scenario": "A user suspects their passphrase leaked, resets it, and the MCP keeps serving the old unlock state until restart.",
+      "fix": "Add POST /lock to the internal listener (bearer + unlock audience, sub from the token; MFA not required). Restore admin /api/lock and the UI buttons. Call it best-effort after passphrase change and reset.",
+      "acceptance": "After /api/passphrase/reset, /api/unlock-status reports no unlocked credentials for that sub.",
+      "status": "fixed",
+      "resolution": "Restored POST /lock on the internal listener (server.py:647, bearer + unlock audience, no MFA/freshness), the admin POST /api/lock via _mcp_lock_all called after passphrase change/reset (connections.py), and the UI Lock button in UnlockPanel.tsx. tests/test_regional_deployment.py asserts /lock returns 200 without MFA or freshness.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified",
+        "note": "Internal POST /lock, admin /api/lock, _mcp_lock_all after passphrase change/reset, and UI Lock button restored."
+      }
+    },
+    {
+      "id": "R07",
+      "severity": "medium",
+      "category": "rollout",
+      "area": "mcp-server",
+      "title": "New startup requirements break existing deployments; dev mode can no longer unlock",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 62,
+      "also_in": [
+        "pytidb/ext/mcp/server.py:899"
+      ],
+      "spec_ref": "M1, M3",
+      "problem": "YOMO_MCP_INTERNAL_PORT defaults to 8081, so YOMO_MCP_REGION, YOMO_MCP_UNLOCK_AUDIENCE, auth and a deployment_info row become mandatory. The jay-ws docker-compose and today's us-east-1 tfvars lack them, so the process fails to start after an image upgrade. With INTERNAL_PORT=0 the unlock routes are gone entirely, so local development has no way to unlock (as the spec says, but not documented).",
+      "failure_scenario": "Pull the new image on jay-ws: the MCP container exits with 'YOMO_MCP_REGION is required ...'.",
+      "fix": "Update docker-compose / .env.example and the us-east-1 terraform.tfvars with the new variables. Add a 'Rollout order' section to the README: DDL + deployment_info + region backfill (R03), Keycloak (K1–K3), MCP image, admin image, then Terraform. For dev, document running with the internal port bound to localhost instead of 0.",
+      "acceptance": "docker compose up on jay-ws starts cleanly with the documented .env, and the unlock flow works locally.",
+      "status": "fixed",
+      "resolution": "R07 is complete now that R19 is fixed: docker-compose.yml publishes the internal listener on 127.0.0.1 only (127.0.0.1:18084:8081) and defines YOMO_MCP_INTERNAL_PORT/REGION/UNLOCK_AUDIENCE/AUDIENCE; both terraform.tfvars examples carry the new variables; and deploy/terraform/README.md has the Rollout order (DDL + deployment_info + region backfill, Keycloak, MCP image, admin image, Terraform) plus the dev bind-to-localhost note. tests/test_regional_deployment.py asserts the compose env vars, the rollout section and both tfvars. docker compose up itself was not run here.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "partially_fixed",
+        "note": "Env vars and rollout order documented, but docker-compose publishes the internal listener on all host interfaces; see R19. docker compose up not run."
+      },
+      "review_3": {
+        "verdict": "verified",
+        "note": "Compose binds 127.0.0.1:18084:8081 and sets the new env vars; README rollout order present. docker compose up not run by reviewer."
+      }
+    },
+    {
+      "id": "R08",
+      "severity": "medium",
+      "category": "correctness",
+      "area": "mcp-server",
+      "title": "A normal SIGTERM shutdown raises 'listener stopped unexpectedly'",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 991,
+      "problem": "run_regional_http_servers raises RuntimeError as soon as either uvicorn server finishes, including on a normal SIGTERM. The two uvicorn servers also each install their own signal handlers, so only one may see the signal. ECS deploys and scale-in then log a traceback and a non-zero exit code.",
+      "failure_scenario": "Every ECS deployment logs RuntimeError and the stopped task shows exit code 1.",
+      "fix": "Install one signal handler in run_regional_http_servers that sets should_exit on both servers (stop uvicorn's own signal capture, e.g. with a Server subclass whose capture_signals is a no-op). Raise only when a server exits while no shutdown was requested.",
+      "acceptance": "Sending SIGTERM to the process exits with code 0, both ports close, and no traceback is logged.",
+      "status": "fixed",
+      "resolution": "The single-handler shutdown now actually works: _NoSignalServer.capture_signals returns a context manager (R18 fix), so run_regional_http_servers installs one loop.add_signal_handler that sets should_exit on both servers and raises RuntimeError only when a listener exits with no shutdown requested. tests/test_regional_deployment.py starts the servers and sends SIGTERM (the same path as ECS scale-in), asserting the coroutine returns cleanly with no 'listener stopped unexpectedly'. The exit-code-0 acceptance in a real container was not re-run here.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "also_in": [],
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "reopened",
+        "note": "The fix crashes the server at startup; see R18."
+      },
+      "review_3": {
+        "verdict": "verified",
+        "note": "Same real-process run: clean return on SIGTERM, no 'listener stopped unexpectedly'."
+      }
+    },
+    {
+      "id": "R09",
+      "severity": "medium",
+      "category": "correctness",
+      "area": "frontend",
+      "verdict": "PLAUSIBLE",
+      "title": "Re-authentication on auth_too_old uses signinPopup outside a user gesture",
+      "file": "admin-web/frontend/src/pages/ConnectionsPage.tsx",
+      "line": 77,
+      "also_in": [
+        "admin-web/frontend/src/pages/UnlockApprovalPage.tsx:92",
+        "admin-web/frontend/src/auth/mfa.ts"
+      ],
+      "spec_ref": "F3",
+      "problem": "retryAfterFreshAuth opens signinPopup only after Argon2 derivation and a failed API call. By then the click's user activation has usually expired, so browsers block the popup. No popup_redirect_uri or popup callback handling is configured either.",
+      "failure_scenario": "A user unlocks more than 10 minutes after logging in: the popup is blocked and the unlock fails with no clear way forward.",
+      "fix": "On auth_too_old, rememberReturnTo(current URL incl. ?unlock=1&user_ids=...) and call signinRedirect({ extraQueryParams: { max_age: '0' } }), then let the user resubmit. Alternatively show a 'Sign in again' button that opens the popup directly in its click handler. Verify in Chrome and Safari.",
+      "acceptance": "With an access token whose auth_time is older than 600 s, clicking Unlock leads to a fresh login and a successful unlock, in Chrome and Safari, with default popup settings.",
+      "status": "fixed",
+      "resolution": "ConnectionsPage.tsx and UnlockApprovalPage.tsx now call rememberReturnTo() (preserving the ?unlock=1&user_ids=... deep link) and signinRedirect({ extraQueryParams: { max_age: '0' } }) on auth_too_old instead of signinPopup outside a user gesture. Browser verification in Chrome/Safari still needs a manual run.",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "verified_in_code",
+        "note": "auth_too_old now does rememberReturnTo() + signinRedirect({max_age:'0'}); no popup. Not exercised in a browser."
+      }
+    },
+    {
+      "id": "R10",
+      "severity": "medium",
+      "category": "config",
+      "area": "keycloak+terraform",
+      "title": "The per-region MCP audience and resource URL are not provisioned in Keycloak; the legacy hostname mismatches",
+      "file": "docs/keycloak-mcp-realm.md",
+      "line": 99,
+      "also_in": [
+        "deploy/terraform/envs/ap-northeast-1/terraform.tfvars.example:22"
+      ],
+      "spec_ref": "T3, K1",
+      "problem": "The example sets YOMO_MCP_AUDIENCE=https://mcp-<region>.tidbkit.com, but the realm doc still maps aud=https://mcp.tidbkit.com (yomo-mcp-resource-audience on tidb-mcp-trae), and dynamically registered clients get no audience mapper. Tokens for the new hostnames are rejected with 401. extra_hostnames also keeps tidb-mcp-<region>.tidbkit.com routed while YOMO_MCP_RESOURCE_URL points at mcp-<region>, so protected-resource metadata no longer matches the URL clients use on the old host.",
+      "failure_scenario": "Claude Code connects to https://mcp-us-east-1.tidbkit.com/mcp: OAuth succeeds, but every call returns 401 (audience mismatch).",
+      "fix": "Document and script one audience per regional MCP resource URL (a mapper per region, or a shared audience value used in every region's YOMO_MCP_AUDIENCE), including dynamically registered clients. For the old hostname, either keep it as the resource URL until migration or answer with a redirect. Do not serve it with mismatched metadata.",
+      "acceptance": "A token obtained by a dynamically registered client for mcp-<region> passes the public verifier, and /.well-known/oauth-protected-resource on each routed hostname names that same hostname.",
+      "status": "fixed",
+      "resolution": "docs/keycloak-mcp-realm.md now provisions a realm-wide default client scope `mcp-resource-audience` carrying one oidc-audience-mapper per regional resource URL and adds it to default-default-client-scopes, so tidb-mcp-trae and every dynamically registered client inherit the regional aud (the Allowed Client Scopes policy grants realm defaults). The bootstrap script no longer creates the legacy per-client mapper pinned to aud=https://mcp.tidbkit.com; §3.2/§3.4/§4.1/§11 and the manual steps were updated to match. tests/test_regional_deployment.py asserts the scope, the default-scope wiring, the per-region mapper and the removal of the legacy aud. A live realm check of a DCR-client token is still required (documented in the script's manual step 4).",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "review_2": {
+        "verdict": "reopened",
+        "note": "§3.4 documents the options, but the bootstrap script in the same doc still creates yomo-mcp-resource-audience with aud=https://mcp.tidbkit.com (line ~535), and nothing adds the regional audience to newly registered dynamic clients (Claude Code / Trae). Those clients will still get 401 on mcp-<region>. Fix: update the script to the chosen option, and for dynamic clients use a realm-level default client scope that carries the audience mapper(s) (or the shared-audience option)."
+      },
+      "review_3": {
+        "verdict": "verified_with_followup",
+        "note": "Realm default scope mcp-resource-audience with one audience mapper per region is a sound design and fixes new DCR clients. Migration gaps moved to R21."
+      }
+    },
+    {
+      "id": "R12",
+      "severity": "medium",
+      "category": "test-coverage",
+      "area": "mcp-server+admin",
+      "title": "No tests cover the new security-critical behavior",
+      "file": "tests/",
+      "line": 1,
+      "spec_ref": "§9 Acceptance criteria",
+      "problem": "No tests were added for: public listener 404 on /unlock, /unlock-status, /test-connection; the internal verifier's audience, amr and auth_time rules; the public verifier rejecting an unlock-only token; the region filter; deployment_info mismatch aborting startup; the wait_seconds clamp; admin get_subject_fresh_mfa.",
+      "failure_scenario": "A future refactor re-exposes /unlock on the public port and nothing catches it.",
+      "fix": "Add pytest units with an in-memory JWKS (or a monkeypatched verifier) and Starlette TestClient for both apps. Add a terraform validate + plan check for both envs to CI.",
+      "acceptance": "pytest covers each §9 item that can run without AWS. CI runs terraform validate for both envs.",
+      "status": "fixed",
+      "resolution": "Added tests/test_regional_deployment.py (34 DB-free unit tests using an in-memory JWKS and Starlette requests) covering the §9 items, and .github/workflows/terraform.yml running terraform validate for both envs. The 34 tests pass; see implementer_report for full-suite results.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "also_in": [],
+      "review_2": {
+        "verdict": "verified",
+        "note": "tests/test_regional_deployment.py: 34 passed in 1.16 s (re-run by reviewer on jay-ws). Gap: nothing exercises run_regional_http_servers, which is how R18 slipped through."
+      }
+    },
+    {
+      "id": "R19",
+      "severity": "medium",
+      "category": "security",
+      "area": "dev-config",
+      "verdict": "CONFIRMED",
+      "title": "docker-compose publishes the internal unlock listener on every host interface",
+      "file": "docker-compose.yml",
+      "line": 20,
+      "also_in": [],
+      "spec_ref": "D5, R07 fix text ('bind to localhost')",
+      "problem": "`- \"18084:8081\"` binds 0.0.0.0 on the Docker host, so /unlock, /lock and /test-connection are reachable from the network (jay-ws). That contradicts D5 and the resolution text for R07.",
+      "failure_scenario": "Anyone who can reach jay-ws:18084 can call the internal routes (still token-gated, but the port was meant to be private).",
+      "fix": "Use `- \"127.0.0.1:18084:8081\"`, or drop the mapping and let the admin container reach `http://tidb-mcp:8081` over the compose network.",
+      "acceptance": "`ss -ltnp | grep 18084` on the host shows 127.0.0.1 only (or no host port).",
+      "status": "fixed",
+      "resolution": "docker-compose.yml now publishes the internal listener as 127.0.0.1:18084:8081 (with a comment explaining D5 and that the admin container reaches it over the compose network), so /unlock, /lock and /test-connection are no longer exposed on the host's network interfaces. tests/test_regional_deployment.py asserts the loopback binding and that the old 0.0.0.0 form is gone.",
+      "pre_existing": false,
+      "review_3": {
+        "verdict": "verified",
+        "note": "Loopback-only binding confirmed in docker-compose.yml."
+      }
+    },
+    {
+      "id": "R13",
+      "severity": "low",
+      "category": "security",
+      "area": "mcp-server",
+      "title": "The public verifier still accepts admin tokens when YOMO_MCP_AUDIENCE is unset",
+      "file": "pytidb/ext/mcp/auth.py",
+      "line": 211,
+      "spec_ref": "M2",
+      "problem": "reject_only_audience rejects a token only when aud equals {unlock}. Admin SPA tokens carry the unlock audience plus others (e.g. 'account'), so with YOMO_MCP_AUDIENCE unset (verify_aud off) they are accepted on /mcp.",
+      "failure_scenario": "A deployment without YOMO_MCP_AUDIENCE: an admin-page token works as an MCP client token.",
+      "fix": "When the internal listener is enabled, fail startup unless YOMO_MCP_AUDIENCE is set. Or reject on the public listener any token whose aud contains the unlock audience.",
+      "acceptance": "Unit test: a token with aud=[tidb-mcp-unlock, account] is rejected by the public verifier.",
+      "status": "fixed",
+      "resolution": "auth.py added a reject_audience parameter and _verify now rejects any token whose aud contains it; the public verifier is built with reject_audience=YOMO_MCP_UNLOCK_AUDIENCE (server.py:332) and configure_internal_listener requires YOMO_MCP_AUDIENCE and forbids it equalling the unlock audience. tests/test_regional_deployment.py asserts aud=[tidb-mcp-unlock, account] is rejected and an MCP-client token is accepted.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "also_in": [],
+      "review_2": {
+        "verdict": "verified",
+        "note": "Public verifier rejects any token whose aud contains the unlock audience; YOMO_MCP_AUDIENCE now required when the internal listener is on."
+      }
+    },
+    {
+      "id": "R14",
+      "severity": "low",
+      "category": "security",
+      "area": "admin",
+      "status": "fixed",
+      "verdict": "CONFIRMED",
+      "title": "The admin API accepts any realm token because MCP_ADMIN_AUDIENCE is empty (pre-existing)",
+      "file": "admin-web/backend/app/config.py",
+      "line": 88,
+      "pre_existing": true,
+      "problem": "MCP_ADMIN_AUDIENCE is empty in the deployed .env and absent from the new tfvars example, so tokens issued to MCP clients (tidb-mcp-trae, dynamic clients) are accepted by the admin API. Admin tokens now always carry aud=tidb-mcp-unlock, so a strict audience is available.",
+      "failure_scenario": "An MCP client's access token lists or edits connection profiles through the admin API.",
+      "fix": "Set MCP_ADMIN_AUDIENCE=tidb-mcp-unlock (or a dedicated admin audience) in the tfvars examples and README, and consider making it required in production.",
+      "acceptance": "The admin API returns 401 for a tidb-mcp-trae token.",
+      "resolution": "Set MCP_ADMIN_AUDIENCE=tidb-mcp-unlock in both terraform.tfvars examples, .env.example and the README so the admin API no longer accepts MCP-client tokens; config.load_settings().audience reads it (covered by a unit test). The 401-for-tidb-mcp-trae check needs a live realm.",
+      "also_in": [],
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "verified",
+        "note": "MCP_ADMIN_AUDIENCE=tidb-mcp-unlock in both tfvars examples and docs."
+      }
+    },
+    {
+      "id": "R15",
+      "severity": "low",
+      "category": "security",
+      "area": "admin",
+      "pre_existing": true,
+      "title": "The unhandled-exception handler still returns exception text to the client",
+      "file": "admin-web/backend/app/main.py",
+      "line": 95,
+      "also_in": [
+        "admin-web/backend/app/chat.py (RUN_ERROR / tool error text)"
+      ],
+      "spec_ref": "M5",
+      "problem": "The new comment says exception text may contain SQL or credentials, and logging was reduced to the type name. But the response body still includes f'{type(exc).__name__}: {exc}'.",
+      "failure_scenario": "A driver error that echoes a connection string is shown in the browser.",
+      "fix": "Return {'detail': 'Internal error', 'request_id': <uuid>} and log the same request_id with the exception type.",
+      "acceptance": "A forced exception returns a generic message, and the response contains no exception text.",
+      "status": "fixed",
+      "resolution": "The unhandled-exception handler in admin-web/backend/app/main.py now returns {'detail': 'Internal error', 'request_id': <uuid>} and logs only the request_id with the exception type, so no exception text reaches the client.",
+      "verdict": "CONFIRMED",
+      "review_2": {
+        "verdict": "verified",
+        "note": "Handler returns a generic detail plus request_id; exception text is no longer sent."
+      }
+    },
+    {
+      "id": "R16",
+      "severity": "low",
+      "category": "hygiene",
+      "area": "repo",
+      "title": "Stray files in the working tree",
+      "file": "deploy/main.tf",
+      "line": 1,
+      "also_in": [
+        "deploy/outputs.tf",
+        "deploy/variables.tf",
+        ".tmp_kc_orphan_delete.py",
+        ".tmp_kc_recreate.sh"
+      ],
+      "problem": "deploy/{main,outputs,variables}.tf is a copy of modules/mcp-region at the wrong level. The two .tmp_kc_* files are empty scratch files.",
+      "failure_scenario": "They get committed and confuse later Terraform runs or reviewers.",
+      "fix": "Delete them. Do not commit deploy/terraform/envs/*/terraform.tfvars (already ignored).",
+      "acceptance": "git status shows none of these paths.",
+      "status": "fixed",
+      "resolution": "Deleted deploy/main.tf, deploy/outputs.tf, deploy/variables.tf, .tmp_kc_orphan_delete.py and .tmp_kc_recreate.sh; none of these paths remain in git status.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "verified",
+        "note": "deploy/*.tf at the wrong level and .tmp_kc_* are gone."
+      }
+    },
+    {
+      "id": "R17",
+      "severity": "low",
+      "category": "maintainability",
+      "area": "admin",
+      "title": "The admin Dockerfile hard-codes dependencies instead of using the backend's pyproject",
+      "file": "admin-web/Dockerfile",
+      "line": 20,
+      "problem": "The pip install line repeats fastapi, uvicorn and python-dotenv by hand, while admin-web/backend/pyproject.toml (and uv.lock) is the source of truth. The two drift: cryptography and future deps are only covered through pytidb[mcp].",
+      "failure_scenario": "A dependency added to the backend's pyproject is missing from the image, and the import fails only in production.",
+      "fix": "Install from the backend project (e.g. `uv export --frozen` from uv.lock, then pip install -r), or `pip install ./admin-web/backend` with pytidb installed from the copied source first.",
+      "acceptance": "The image installs exactly what uv.lock pins.",
+      "status": "fixed",
+      "resolution": "admin-web/Dockerfile now installs the MCP package from the copied source (pip install '.[mcp]') and then pip install ./admin-web/backend, so admin-web/backend/pyproject.toml is the single source of dependency truth instead of a hand-copied list.",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "also_in": [],
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "verified_in_code",
+        "note": "Dockerfile installs ./admin-web/backend after .[mcp]; the backend wheel builds. docker build not run."
+      }
+    },
+    {
+      "id": "R20",
+      "severity": "low",
+      "category": "security",
+      "area": "mcp-server",
+      "verdict": "CONFIRMED",
+      "title": "Probe target checks only literal IPs; an empty user_ids list on /lock locks everything",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 507,
+      "also_in": [
+        "pytidb/ext/mcp/server.py (lock_route: `if user_ids:`)"
+      ],
+      "spec_ref": null,
+      "problem": "_probe_target_error accepts any DNS name, so a name that resolves to a loopback or link-local address or the meta DB passes (the port allow-list limits the impact). In lock_route, `user_ids=[]` is treated like 'omitted' and drops the whole session.",
+      "failure_scenario": "A probe to 127.0.0.1.nip.io:4000 is allowed. A client sending user_ids=[] locks all credentials.",
+      "fix": "Resolve the name (socket.getaddrinfo in the worker thread) and apply the same address checks to every result before connecting. In lock_route, distinguish `None` (all) from `[]` (none).",
+      "acceptance": "Unit tests: localhost-resolving name -> 400; /lock with user_ids=[] -> locked 0.",
+      "status": "fixed",
+      "resolution": "_probe_target_error now resolves a DNS target via socket.getaddrinfo (run in the worker thread from test_connection_route, since resolution is blocking) and applies the loopback/link-local/multicast/unspecified/reserved and meta-DB checks to every resolved address; lock_route now treats a missing user_ids as lock-all and an explicit (possibly empty) list as lock-exactly-those, so user_ids=[] locks 0. tests/test_regional_deployment.py covers the resolving-name reject/accept cases and the []/omitted/list /lock behaviour.",
+      "pre_existing": false,
+      "review_3": {
+        "verdict": "verified",
+        "note": "DNS names resolved via getaddrinfo in the worker thread and every address checked; /lock distinguishes None from []. Accepted residual: the meta-DB check compares against the TIDB_HOST name, not its resolved IPs, and resolve-then-connect is not rebinding-proof; the port allow-list (4000/3306) + MFA + rate limit bound the impact."
+      }
+    }
+  ],
+  "review_rounds": [
+    {
+      "round": 2,
+      "date": "2026-12-15",
+      "verdict": "changes_requested",
+      "summary": "13 of 16 claimed fixes verified (2 only in code: R09 browser, R17 docker build). Reopened: R08 (its fix causes new blocker R18), R10 (script and dynamic clients still use the old audience), R07 partly (R19). New: R18 high, R19 medium, R20 low. Reviewer re-ran tests/test_regional_deployment.py: 34 passed.",
+      "open_findings": [
+        "R18",
+        "R07",
+        "R08",
+        "R10",
+        "R19",
+        "R20"
+      ]
+    },
+    {
+      "round": 3,
+      "date": "2026-12-15",
+      "verdict": "approved_with_followups",
+      "summary": "All six round-2 findings verified. R18/R08 confirmed with a real process and real SIGTERM (exit 0). Reviewer re-ran tests/test_regional_deployment.py (45 passed) and terraform fmt/validate for both envs (clean). Code is ready; one medium rollout gap remains in the Keycloak migration (R21), and R11 is the maintainer's decision.",
+      "open_findings": [
+        "R11",
+        "R21"
+      ]
+    }
+  ]
+}

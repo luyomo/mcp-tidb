@@ -1,9 +1,16 @@
 from typing import Literal
 
 import click
+import asyncio
 
 from pytidb.ext.mcp import auth as mcp_auth
-from pytidb.ext.mcp.server import AUTH_ENABLED, mcp, log
+from pytidb.ext.mcp.server import (
+    AUTH_ENABLED,
+    configure_internal_listener,
+    mcp,
+    log,
+    run_regional_http_servers,
+)
 
 
 @click.command()
@@ -44,9 +51,19 @@ def main(
             )
         # In mcp 2.x, transport-specific params (host/port) moved off the
         # MCPServer constructor onto run().
-        mcp.run(
-            transport="streamable-http", host=host, port=port, streamable_http_path=path
-        )
+        if configure_internal_listener():
+            asyncio.run(
+                run_regional_http_servers(
+                    host=host, port=port, streamable_http_path=path
+                )
+            )
+        else:
+            mcp.run(
+                transport="streamable-http",
+                host=host,
+                port=port,
+                streamable_http_path=path,
+            )
     else:
         if AUTH_ENABLED:
             log.warning(

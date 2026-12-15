@@ -17,6 +17,10 @@ services:
       - .env
     ports:
       - "18083:8080" # container listens on 8080 (see Dockerfile ENTRYPOINT)
+      # Internal unlock listener. Bind to 127.0.0.1 only: /unlock, /lock and
+      # /test-connection must never be reachable from the network (D5). The admin
+      # container reaches it as http://yomo-mcp-server:8081 over the compose net.
+      - "127.0.0.1:18084:8081"
     extra_hosts:
       # Lets the container reach a TiDB running on the Docker host.
       - "host.docker.internal:host-gateway"
@@ -59,4 +63,16 @@ services:
       # credential (and the `unlock_connection` tool) hand the user a link to
       # approve it via Keycloak sign-in + master passphrase. Leave empty to disable.
       YOMO_MCP_ADMIN_WEB_URL: ${YOMO_MCP_ADMIN_WEB_URL:-}
+      # --- Regional / unlock listener ---
+      # The admin UI needs the internal unlock listener, so it must be enabled:
+      # a real port (NOT 0, which disables it). The process now requires a region
+      # and a dedicated unlock audience -- it refuses to start without them.
+      YOMO_MCP_INTERNAL_PORT: ${YOMO_MCP_INTERNAL_PORT:-8081}
+      YOMO_MCP_REGION: ${YOMO_MCP_REGION:-local}
+      YOMO_MCP_UNLOCK_AUDIENCE: ${YOMO_MCP_UNLOCK_AUDIENCE:-tidb-mcp-unlock}
+      # NOTE: YOMO_MCP_AUDIENCE (above) must be set and differ from the unlock
+      # audience when the internal listener is on, so the public listener can
+      # tell an admin token from an MCP client token.
+      YOMO_MCP_UNLOCK_MFA_AMR: ${YOMO_MCP_UNLOCK_MFA_AMR:-otp}
+      YOMO_MCP_UNLOCK_MAX_AUTH_AGE: ${YOMO_MCP_UNLOCK_MAX_AUTH_AGE:-600}
     restart: unless-stopped

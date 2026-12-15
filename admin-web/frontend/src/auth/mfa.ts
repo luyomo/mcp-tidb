@@ -11,6 +11,25 @@ const MFA_AMR = (import.meta.env.VITE_OIDC_MFA_AMR ?? 'otp')
 
 /** Backend error code returned when a token lacks the MFA (`amr`) assertion. */
 const MFA_REQUIRED_CODE = 'mfa_required'
+const AUTH_TOO_OLD_CODE = 'auth_too_old'
+
+/** Retry one sensitive API request after a fresh interactive login. */
+export async function retryAfterFreshAuth<T>(
+  token: string,
+  operation: (accessToken: string) => Promise<T>,
+  reauthenticate: () => Promise<string>,
+): Promise<T> {
+  try {
+    return await operation(token)
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== AUTH_TOO_OLD_CODE) {
+      throw error
+    }
+    const freshToken = await reauthenticate()
+    if (!freshToken) throw error
+    return operation(freshToken)
+  }
+}
 
 /** Decode a JWT payload (the middle segment) without verifying it. */
 function decodeJwtPayload(token: string | undefined): Record<string, unknown> {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { api } from '../api/client'
 import { rememberReturnTo } from '../auth/config'
-import { useApiErrorHandler } from '../auth/mfa'
+import { retryAfterFreshAuth, useApiErrorHandler } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import type { KeyInfo } from '../types'
 import { SecretInput } from '../components/SecretInput'
@@ -88,6 +88,15 @@ export function UnlockApprovalPage({ onDone }: Props) {
   }, [signinRedirect])
 
   const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const reauthenticate = useCallback(async () => {
+    // A popup opened here (after Argon2 derivation + a failed API call) is
+    // outside the original click's user activation, so browsers block it. Use a
+    // full-page redirect with max_age=0 to force a fresh interactive login;
+    // rememberReturnTo() keeps the approval deep link, and the user resubmits.
+    rememberReturnTo()
+    await signinRedirect({ extraQueryParams: { max_age: '0' } })
+    return ''
+  }, [signinRedirect])
 
   const load = useCallback(async () => {
     if (!token) return
@@ -141,7 +150,12 @@ export function UnlockApprovalPage({ onDone }: Props) {
       const { argon2_salt } = await api.argon2Salt(token)
       const k_user = await deriveKUser(passphrase, argon2_salt)
       const ttlSeconds = ttl === 'forever' ? 0 : Number(ttl)
-      const unlock = await api.unlock(token, k_user, selectedIds, ttlSeconds)
+      const unlock = await retryAfterFreshAuth(
+        token,
+        (freshToken) =>
+          api.unlock(freshToken, k_user, selectedIds, ttlSeconds),
+        reauthenticate,
+      )
       setPassphrase('')
       if (unlock.ok) {
         setResult({

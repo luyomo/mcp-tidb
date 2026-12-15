@@ -17,10 +17,9 @@ DEFAULT_DISCOVERY_URL = (
 
 _DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
 
-#: Browser origins allowed to call this API. The dev server and the prod host.
+#: Browser origins used only for local development; production is same-origin.
 DEFAULT_CORS_ORIGINS = [
     "http://localhost:5173",
-    "https://mcp-admin.tidbkit.com",
 ]
 
 
@@ -52,9 +51,10 @@ class Settings:
     audience: str | None
     required_scopes: list[str] = field(default_factory=list)
     cors_origins: list[str] = field(default_factory=list)
-    #: Base URL of the yomo MCP server. When set, the admin API proxies
-    #: credential-unlock requests to ``<mcp_server_url>/unlock``.
+    #: Internal Service Connect URL of this region's MCP listener.
     mcp_server_url: str | None = None
+    #: AWS region served by this admin stack.
+    region: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     #: Whether a credential write (save/rotate a DB password) must carry an
@@ -64,6 +64,8 @@ class Settings:
     require_mfa: bool = True
     #: Accepted ``amr`` values (authentication method references), e.g. ``otp``.
     mfa_amr: list[str] = field(default_factory=lambda: ["otp"])
+    #: Maximum age of the user's last interactive authentication for unlock.
+    unlock_max_auth_age: int = 600
     #: Optional natural-language admin assistant (read-only). Disabled unless
     #: both ``chat_model`` and ``chat_api_key`` are set. Any OpenAI-compatible
     #: ``/chat/completions`` endpoint works via ``chat_base_url``.
@@ -85,16 +87,19 @@ def load_settings() -> Settings:
         issuer_url=issuer_url,
         audience=os.getenv("MCP_ADMIN_AUDIENCE") or None,
         required_scopes=csv(os.getenv("MCP_ADMIN_REQUIRED_SCOPES")),
-        cors_origins=csv(os.getenv("MCP_ADMIN_CORS_ORIGINS"))
-        or list(DEFAULT_CORS_ORIGINS),
+        cors_origins=(
+            csv(os.getenv("MCP_ADMIN_CORS_ORIGINS"))
+            if "MCP_ADMIN_CORS_ORIGINS" in os.environ
+            else list(DEFAULT_CORS_ORIGINS)
+        ),
         mcp_server_url=os.getenv("MCP_ADMIN_MCP_SERVER_URL") or None,
+        region=os.getenv("MCP_ADMIN_REGION") or None,
         host=os.getenv("MCP_ADMIN_HOST", "127.0.0.1"),
         port=int(os.getenv("MCP_ADMIN_PORT", "8000")),
         require_mfa=bool_env(os.getenv("MCP_ADMIN_REQUIRE_MFA"), True),
         mfa_amr=csv(os.getenv("MCP_ADMIN_MFA_AMR")) or ["otp"],
+        unlock_max_auth_age=int(os.getenv("MCP_ADMIN_UNLOCK_MAX_AUTH_AGE", "600")),
         chat_model=os.getenv("MCP_ADMIN_CHAT_MODEL") or None,
         chat_api_key=os.getenv("MCP_ADMIN_CHAT_API_KEY") or None,
-        chat_base_url=os.getenv(
-            "MCP_ADMIN_CHAT_BASE_URL", "https://api.openai.com/v1"
-        ),
+        chat_base_url=os.getenv("MCP_ADMIN_CHAT_BASE_URL", "https://api.openai.com/v1"),
     )

@@ -16,6 +16,16 @@ class ConnectionBase(BaseModel):
     endpoint: str = Field(..., description="Hostname or IP of the target database")
     port: int = Field(4000, description="TCP port of the target database")
     description: str | None = Field("", description="Human readable description")
+    region: str = Field(
+        "",
+        description="Deployment region assigned by the server; client input is ignored",
+    )
+    is_public: bool = Field(
+        False,
+        description="True when the endpoint is reachable from any region "
+        "(a public endpoint); False when it is private and only reachable from "
+        "``region``",
+    )
 
 
 class ConnectionCreate(ConnectionBase):
@@ -118,14 +128,6 @@ class UnlockRequest(BaseModel):
     )
 
 
-class LockRequest(BaseModel):
-    """Credentials to lock (drop from the MCP server's memory)."""
-
-    user_ids: list[int] | None = Field(
-        None, description="Credential ids to lock; omit to lock every credential owned"
-    )
-
-
 class UnlockResult(BaseModel):
     """Outcome of proxying an unlock to the MCP server."""
 
@@ -135,20 +137,29 @@ class UnlockResult(BaseModel):
     expires_in: int | None = None
 
 
-class LockResult(BaseModel):
-    """Outcome of proxying a lock to the MCP server."""
-
-    ok: bool
-    message: str | None = None
-    locked: int | None = None
-
-
 class UnlockStatusOut(BaseModel):
     """Which credentials are currently unlocked in the MCP server's memory."""
 
     available: bool
     unlocked: list[int] = Field(default_factory=list)
     expires_in: int | None = None
+    message: str | None = None
+
+
+class LockRequest(BaseModel):
+    """Credentials to re-lock; omit ``user_ids`` to drop the whole session."""
+
+    user_ids: list[int] | None = Field(
+        None,
+        description="Credential ids to re-lock; omit to lock every credential owned",
+    )
+
+
+class LockResult(BaseModel):
+    """Outcome of revoking the caller's in-RAM unlock state."""
+
+    ok: bool
+    locked: int = 0
     message: str | None = None
 
 
@@ -164,6 +175,8 @@ class KeyOut(BaseModel):
     db_type: str
     endpoint: str
     port: int
+    region: str = ""
+    is_public: bool = False
     unlocked: bool = False
     #: ``False`` when the sealed password was cleared by a passphrase reset and
     #: the credential still needs re-registration.

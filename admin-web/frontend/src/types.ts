@@ -8,6 +8,10 @@ export interface Connection {
   endpoint: string
   port: number
   description: string | null
+  /** Region this deployment serves. */
+  region: string
+  /** True when the endpoint is reachable from any region (a public endpoint). */
+  is_public: boolean
 }
 
 export interface ConnectionUser {
@@ -25,6 +29,8 @@ export interface ConnectionPayload {
   endpoint: string
   port: number
   description: string
+  /** True when the endpoint is reachable from any region. */
+  is_public: boolean
 }
 
 export interface ConnectionCreatePayload extends ConnectionPayload {
@@ -78,10 +84,11 @@ export interface UnlockResult {
   expires_in: number | null
 }
 
+/** Outcome of revoking unlock state before its TTL elapses. */
 export interface LockResult {
   ok: boolean
+  locked: number
   message: string | null
-  locked: number | null
 }
 
 /** One stored credential (key) and the connection profile it belongs to. */
@@ -96,6 +103,10 @@ export interface KeyInfo {
   db_type: string
   endpoint: string
   port: number
+  /** Region that can reach the endpoint (routing hint), e.g. `us-east-1`. */
+  region: string
+  /** True when the endpoint is reachable from any region. */
+  is_public: boolean
   /** Whether the MCP server currently holds this key in memory. */
   unlocked: boolean
   /** False when a passphrase reset cleared this credential; it needs re-registering. */

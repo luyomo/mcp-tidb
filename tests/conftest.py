@@ -34,7 +34,7 @@ def generate_dynamic_name(prefix: str = "test_pytidb") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def shared_client(env) -> Generator[TiDBClient, None, None]:
     """
     Create a shared TiDBClient instance that persists across multiple test functions.

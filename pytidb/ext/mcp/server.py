@@ -1,12 +1,18 @@
 import atexit
+import asyncio
 import base64
 import binascii
+import contextlib
+import ipaddress
 import logging
 import os
 import re
+import signal
+import socket
 import threading
 import time
 import uuid
+from collections import deque
 from urllib.parse import urlencode
 
 import anyio
@@ -20,6 +26,8 @@ from dataclasses import dataclass
 from pydantic import MySQLDsn
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from starlette.applications import Starlette
 
 from pytidb import TiDBClient
 from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN
@@ -56,6 +64,26 @@ ELICITATION_GRACE_SECONDS = 5.0
 
 #: How often `unlock_connection` re-checks the unlock store while waiting.
 UNLOCK_POLL_INTERVAL_SECONDS = 2.0
+INTERNAL_PORT = int(os.getenv("YOMO_MCP_INTERNAL_PORT", "8081") or "0")
+REGION = os.getenv("YOMO_MCP_REGION", "").strip()
+UNLOCK_AUDIENCE = os.getenv("YOMO_MCP_UNLOCK_AUDIENCE", "").strip()
+UNLOCK_MFA_AMR = mcp_auth.split_csv(os.getenv("YOMO_MCP_UNLOCK_MFA_AMR", "otp")) or [
+    "otp"
+]
+UNLOCK_MAX_AUTH_AGE = int(os.getenv("YOMO_MCP_UNLOCK_MAX_AUTH_AGE", "600"))
+
+#: Ports `/test-connection` is allowed to probe (TiDB Cloud and MySQL only).
+TEST_CONNECTION_ALLOWED_PORTS = {4000, 3306}
+#: Connect timeout for the one-off probe, so a blackholed host cannot stall it.
+TEST_CONNECTION_CONNECT_TIMEOUT = 5
+#: Per-subject probe budget, so the route cannot be used to sweep the VPC.
+TEST_CONNECTION_RATE_LIMIT = 30
+TEST_CONNECTION_RATE_WINDOW_SECONDS = 60.0
+_probe_attempts: dict[str, deque[float]] = {}
+_probe_attempts_lock = threading.Lock()
+_internal_listener_enabled = False
+_internal_token_verifier = None
+_regional_app_ready = threading.Event()
 
 
 # TiDB Connector
@@ -241,7 +269,7 @@ def _start_unlock_sweeper() -> threading.Event:
             try:
                 store.evict_expired()
             except Exception as exc:  # noqa: BLE001 - never kill the sweeper
-                log.warning("unlock sweeper failed: %s", exc)
+                log.warning("unlock sweeper failed (cause=%s)", type(exc).__name__)
 
     threading.Thread(target=_sweep, name="unlock-sweeper", daemon=True).start()
     return stop
@@ -256,13 +284,23 @@ async def app_lifespan(app: MCPServer) -> AsyncIterator[AppContext]:
     try:
         log.info("Connecting to meta database...")
         meta_client = connect_meta_client()
-        meta = MetaStore(meta_client)
+        meta = MetaStore(meta_client, region=REGION or None)
+        if _internal_listener_enabled:
+            configured_region = meta.get_deployment_region()
+            if configured_region != REGION:
+                raise RuntimeError(
+                    "Meta DB region mismatch: "
+                    f"deployment_info.region={configured_region!r}, "
+                    f"YOMO_MCP_REGION={REGION!r}"
+                )
         registry = ConnectionRegistry(meta)
+        _regional_app_ready.set()
         yield AppContext(meta=meta, registry=registry)
-    except Exception as e:
-        log.error(f"Failed to connect to meta database: {e}")
-        raise e
+    except Exception as exc:
+        log.error("MCP startup failed (cause=%s)", type(exc).__name__)
+        raise
     finally:
+        _regional_app_ready.clear()
         sweeper_stop.set()
         if registry:
             registry.close_all()
@@ -293,6 +331,7 @@ if AUTH_ENABLED:
     _token_verifier = mcp_auth.OIDCTokenVerifier(
         discovery_url,
         audience=os.getenv("YOMO_MCP_AUDIENCE") or None,
+        reject_audience=os.getenv("YOMO_MCP_UNLOCK_AUDIENCE") or None,
     )
     _auth_settings = mcp_auth.build_auth_settings(
         issuer_url=issuer_url,
@@ -375,16 +414,14 @@ via the `<db_name>.<table_name>` syntax.
 # derives each selected credential's inner key, re-wraps every one under a fresh
 # random key generated for that unlock (never K_server), and keeps the result
 # only in this process's memory -- see ``pytidb.ext.mcp.store.UnlockStore``.
-# A user can then drop those keys again via ``/lock``.
+# Cached keys expire by TTL or are cleared when stale credentials are detected.
 #
 # Each unlock carries an absolute TTL (5 minutes / 1 hour / 1 day / forever);
 # a background sweeper drops and zeroizes sessions once their TTL elapses, so
 # the password is re-locked automatically without another request.
 #
-# These routes are registered with ``custom_route``, which bypasses the SDK's
-# bearer-auth middleware by design, so each verifies the caller itself and
-# derives the owner (``sub``) from the verified token: a caller can only ever
-# unlock or lock the credentials they own.
+# Internal routes use a separate verifier and derive the owner (``sub``) from
+# the verified token; the public MCP listener never exposes them.
 
 
 def _unauthorized() -> JSONResponse:
@@ -393,6 +430,62 @@ def _unauthorized() -> JSONResponse:
         status_code=401,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+async def _internal_identity(
+    request: Request,
+    *,
+    require_mfa: bool = True,
+    require_freshness: bool = True,
+) -> tuple[str | None, JSONResponse | None]:
+    """Authenticate one request using the dedicated internal-route audience.
+
+    ``require_mfa`` demands an accepted ``amr`` method (e.g. ``otp``);
+    ``require_freshness`` additionally demands a recent ``auth_time``.  Both
+    default on, so a route must opt out explicitly (``/lock`` needs neither,
+    ``/test-connection`` needs MFA but not freshness).
+    """
+    if not _regional_app_ready.is_set():
+        return None, JSONResponse(
+            {"error": "regional MCP is starting"}, status_code=503
+        )
+    if _internal_token_verifier is None:
+        return None, JSONResponse(
+            {"error": "internal auth is unavailable"}, status_code=401
+        )
+    authorization = request.headers.get("authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None, _unauthorized()
+    try:
+        access_token = await anyio.to_thread.run_sync(
+            _internal_token_verifier._verify, token
+        )
+        claims = access_token.claims if access_token is not None else {}
+    except Exception:  # noqa: BLE001 - do not log token or JWT parser details
+        return None, _unauthorized()
+    sub = claims.get("sub")
+    if not sub:
+        return None, _unauthorized()
+    if require_mfa:
+        amr = claims.get("amr") or []
+        if isinstance(amr, str):
+            amr = [amr]
+        if not any(str(method) in UNLOCK_MFA_AMR for method in amr):
+            return None, JSONResponse({"error": "MFA required"}, status_code=403)
+    if require_freshness:
+        auth_time = claims.get("auth_time")
+        now = int(time.time())
+        if (
+            not isinstance(auth_time, (int, float))
+            or isinstance(auth_time, bool)
+            or auth_time > now + 60
+            or now - auth_time > UNLOCK_MAX_AUTH_AGE
+        ):
+            return None, JSONResponse(
+                {"error": "fresh authentication required"}, status_code=403
+            )
+    return str(sub), None
 
 
 def _invalid_user_ids(raw: object) -> bool:
@@ -408,14 +501,86 @@ def _invalid_ttl(raw: object) -> bool:
     """Return ``True`` when ``raw`` is present but is not a non-negative int."""
     if raw is None:
         return False
+    return not isinstance(raw, int) or isinstance(raw, bool) or raw < 0
+
+
+def _resolve_addresses(
+    host: str,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
+    """Resolve ``host`` to IP addresses, or ``None`` when it does not resolve."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return None
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        try:
+            addresses.append(ipaddress.ip_address(info[4][0]))
+        except ValueError:
+            continue
+    return addresses
+
+
+def _is_forbidden_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
     return (
-        not isinstance(raw, int)
-        or isinstance(raw, bool)
-        or raw < 0
+        address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+        or address.is_reserved
     )
 
 
-@mcp.custom_route("/unlock", methods=["POST"])
+def _probe_target_error(endpoint: str, port: int) -> str | None:
+    """Reject `/test-connection` targets that expose VPC internals.
+
+    Returns an error message, or ``None`` when the target is acceptable.  Only
+    the supported database ports are probed, and loopback / link-local /
+    unspecified / reserved addresses (e.g. the EC2 metadata address
+    ``169.254.169.254``) and the meta DB host itself are refused.  A DNS name is
+    resolved first, so a name that points back at a forbidden address is refused
+    too.  Resolution is blocking, so the caller runs this in a worker thread.
+    """
+    if port not in TEST_CONNECTION_ALLOWED_PORTS:
+        return "port is not allowed"
+    meta_host = (os.getenv("TIDB_HOST") or "").strip().strip("[]").lower()
+    host = endpoint.strip().strip("[]").lower()
+    if host == meta_host:
+        return "endpoint is not allowed"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "endpoint is not allowed"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        resolved = _resolve_addresses(host)
+        if resolved is None:
+            # Unresolvable name: there is nothing to connect to, let the probe
+            # fail on its own rather than block the caller.
+            return None
+        addresses = resolved
+    else:
+        addresses = [address]
+    for addr in addresses:
+        if _is_forbidden_address(addr) or str(addr) == meta_host:
+            return "endpoint is not allowed"
+    return None
+
+
+def _probe_rate_limited(sub: str) -> bool:
+    """Record one probe attempt for ``sub``; return True when over budget."""
+    now = time.monotonic()
+    with _probe_attempts_lock:
+        attempts = _probe_attempts.setdefault(sub, deque())
+        while attempts and now - attempts[0] > TEST_CONNECTION_RATE_WINDOW_SECONDS:
+            attempts.popleft()
+        if len(attempts) >= TEST_CONNECTION_RATE_LIMIT:
+            return True
+        attempts.append(now)
+        return False
+
+
 async def unlock_route(request: Request) -> Response:
     """Unlock the authenticated caller's credentials for the requested TTL.
 
@@ -427,9 +592,10 @@ async def unlock_route(request: Request) -> Response:
     never from the body -- so no request can unlock another user's credentials.
     ``K_user`` is used only to derive the inner keys and is never stored.
     """
-    sub = mcp_auth.current_subject()
-    if not sub:
-        return _unauthorized()
+    sub, failure = await _internal_identity(request)
+    if failure:
+        log.info("unlock sub=unknown creds=0 ttl=0 result=denied")
+        return failure
 
     try:
         body = await request.json()
@@ -440,7 +606,9 @@ async def unlock_route(request: Request) -> Response:
 
     raw = body.get("k_user")
     if not isinstance(raw, str):
-        return JSONResponse({"error": "k_user must be a base64 string"}, status_code=400)
+        return JSONResponse(
+            {"error": "k_user must be a base64 string"}, status_code=400
+        )
     try:
         k_user = base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError):
@@ -462,16 +630,28 @@ async def unlock_route(request: Request) -> Response:
             {"error": "ttl_seconds must be a non-negative integer"}, status_code=400
         )
 
-    meta_client = connect_meta_client()
-    try:
-        meta = MetaStore(meta_client)
-        count = meta.unlock(sub, k_user, cred_ids=user_ids, ttl_seconds=ttl_seconds)
-    except Exception as e:  # noqa: BLE001 - never leak internals to the caller
-        log.error("unlock failed for %s: %s", sub, e)
-        return JSONResponse({"error": "unlock failed"}, status_code=500)
-    finally:
-        meta_client.disconnect()
+    def _do_unlock() -> int:
+        meta_client = connect_meta_client()
+        try:
+            meta = MetaStore(meta_client, region=REGION or None)
+            return meta.unlock(sub, k_user, cred_ids=user_ids, ttl_seconds=ttl_seconds)
+        finally:
+            meta_client.disconnect()
 
+    try:
+        # The DB driver is synchronous and the public/internal servers share one
+        # event loop, so run it in a worker thread to keep /mcp responsive.
+        count = await anyio.to_thread.run_sync(_do_unlock)
+    except Exception:  # noqa: BLE001 - never leak internals to the caller
+        log.error("unlock sub=%s creds=0 ttl=%s result=error", sub, ttl_seconds or 0)
+        return JSONResponse({"error": "unlock failed"}, status_code=500)
+
+    log.info(
+        "unlock sub=%s creds=%s ttl=%s result=ok",
+        sub,
+        count,
+        ttl_seconds or 0,
+    )
     return JSONResponse(
         {
             "ok": True,
@@ -481,12 +661,11 @@ async def unlock_route(request: Request) -> Response:
     )
 
 
-@mcp.custom_route("/unlock-status", methods=["GET"])
 async def unlock_status_route(request: Request) -> Response:
     """Report which of the caller's credentials are currently unlocked in RAM."""
-    sub = mcp_auth.current_subject()
-    if not sub:
-        return _unauthorized()
+    sub, failure = await _internal_identity(request)
+    if failure:
+        return failure
     store = get_unlock_store()
     store.evict_expired()
     return JSONResponse(
@@ -498,36 +677,118 @@ async def unlock_status_route(request: Request) -> Response:
     )
 
 
-@mcp.custom_route("/lock", methods=["POST"])
 async def lock_route(request: Request) -> Response:
-    """Lock (drop from memory) the caller's credentials.
+    """Drop the caller's in-RAM unlock state (revoke before its TTL).
 
-    Body: ``{"user_ids": [<int>, ...]?}``.  When ``user_ids`` is omitted every
-    credential the caller owns is locked; otherwise only those credentials are
-    dropped.  The owner is taken from the verified bearer token.
+    Needs a valid internal bearer token and derives the owner from it, but no
+    MFA and no freshness -- revoking an unlock must stay possible at any time.
+    Body (optional): ``{"user_ids": [<int>, ...]}`` to drop only those
+    credentials; omit it to drop the whole session.
     """
-    sub = mcp_auth.current_subject()
-    if not sub:
-        return _unauthorized()
+    sub, failure = await _internal_identity(
+        request, require_mfa=False, require_freshness=False
+    )
+    if failure:
+        return failure
 
-    raw: object = None
+    user_ids: object = None
     if await request.body():
         try:
             body = await request.json()
         except Exception:
             return JSONResponse({"error": "invalid JSON body"}, status_code=400)
-        raw = body.get("user_ids") if isinstance(body, dict) else None
-        if _invalid_user_ids(raw):
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        user_ids = body.get("user_ids")
+        if _invalid_user_ids(user_ids):
             return JSONResponse(
                 {"error": "user_ids must be a list of integers"}, status_code=400
             )
 
     store = get_unlock_store()
-    if raw is None:
-        locked = store.lock(sub)
+    removed = 0
+    if user_ids is None:
+        # No user_ids key at all -> drop the whole session.
+        removed = store.lock(sub)
     else:
-        locked = sum(store.lock(sub, int(user_id)) for user_id in raw)
-    return JSONResponse({"ok": True, "locked": locked})
+        # An explicit (possibly empty) list selects exactly those credentials;
+        # [] must lock nothing, not everything.
+        for user_id in user_ids:
+            removed += store.lock(sub, int(user_id))
+    log.info("lock sub=%s creds=%s result=ok", sub, removed)
+    return JSONResponse({"ok": True, "locked": removed})
+
+
+async def test_connection_route(request: Request) -> Response:
+    """Open a one-off TiDB connection to probe reachability from this region.
+
+    Body: ``{"endpoint", "port", "user_name", "password", "db_name"}``.  Used
+    by the admin backend to validate a private endpoint from the region whose
+    MCP can actually reach it (the admin backend itself may not).  The
+    credentials are used only for this probe and are never stored.  Requires a
+    valid bearer token plus MFA (freshness is not required, since testing a
+    connection is not a credential disclosure).  Only the supported database
+    ports are probed, loopback/link-local/meta-DB targets are refused, and each
+    subject has a small probe budget -- otherwise this route would be a port
+    scanner against the VPC.
+    """
+    sub, failure = await _internal_identity(
+        request, require_mfa=True, require_freshness=False
+    )
+    if failure:
+        return failure
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+
+    endpoint = body.get("endpoint")
+    port = body.get("port")
+    user_name = body.get("user_name")
+    password = body.get("password")
+    db_name = body.get("db_name")
+    if not isinstance(endpoint, str) or not endpoint:
+        return JSONResponse({"error": "endpoint is required"}, status_code=400)
+    if not isinstance(port, int) or isinstance(port, bool):
+        return JSONResponse({"error": "port must be an integer"}, status_code=400)
+    if not isinstance(user_name, str) or not user_name:
+        return JSONResponse({"error": "user_name is required"}, status_code=400)
+    if not isinstance(password, str):
+        return JSONResponse({"error": "password is required"}, status_code=400)
+    if not isinstance(db_name, str) or not db_name:
+        return JSONResponse({"error": "db_name is required"}, status_code=400)
+
+    # DNS resolution inside the target check is blocking; keep it off the loop.
+    target_error = await anyio.to_thread.run_sync(_probe_target_error, endpoint, port)
+    if target_error:
+        return JSONResponse({"error": target_error}, status_code=400)
+    if _probe_rate_limited(sub or ""):
+        return JSONResponse({"error": "too many requests"}, status_code=429)
+
+    def _probe() -> str:
+        client = TiDBClient.connect(
+            host=endpoint,
+            port=port,
+            username=user_name,
+            password=password,
+            database=db_name,
+            connect_args={"connect_timeout": TEST_CONNECTION_CONNECT_TIMEOUT},
+        )
+        try:
+            return str(client.query("SELECT VERSION()").scalar())
+        finally:
+            client.disconnect()
+
+    try:
+        # Synchronous driver + shared event loop: probe in a worker thread so an
+        # unreachable host cannot stall /mcp for the whole TCP timeout.
+        version = await anyio.to_thread.run_sync(_probe)
+    except Exception:  # noqa: BLE001 - surfaced to the caller as ok=False
+        return JSONResponse({"ok": False, "error": "Connection failed"})
+    return JSONResponse({"ok": True, "server_version": version})
 
 
 # The unlock store is process-wide (the route runs outside any MCP session), so
@@ -578,7 +839,7 @@ def _locked_tool_error(user_id: Optional[int] = None) -> ToolError:
         )
     return ToolError(
         f"{what} is locked. Call the `unlock_connection` tool to obtain an "
-        "approval link, or unlock directly via the server's /unlock endpoint."
+        "approval link, or unlock directly through the regional admin UI."
     )
 
 
@@ -699,7 +960,8 @@ def use_connection(
       credential you own is unlocked.
     - `ttl_seconds` (optional) is the auto-lock window for the resulting unlock
       (omit or 0 for no expiry); it is also suggested to the approval page.
-    - `wait_seconds` (optional) is how long to wait for the approval.
+    - `wait_seconds` (optional) is how long to wait for the approval, clamped to
+      0-60 seconds (default 45) so the request completes before proxy timeouts.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
@@ -707,8 +969,9 @@ async def unlock_connection(
     ctx: Context,
     user_id: Optional[int] = None,
     ttl_seconds: Optional[int] = None,
-    wait_seconds: int = 120,
+    wait_seconds: int = 45,
 ) -> dict:
+    wait_seconds = max(0, min(60, int(wait_seconds)))
     sub = mcp_auth.current_subject()
     if not sub:
         raise ToolError("No authenticated subject; cannot unlock credentials.")
@@ -740,7 +1003,7 @@ async def unlock_connection(
         raise ToolError(
             "Credential(s) are locked and no admin web URL is configured; set "
             "YOMO_MCP_ADMIN_WEB_URL so this tool can provide an approval link, or "
-            "unlock directly via the server's /unlock endpoint."
+            "unlock directly through the regional admin UI."
         )
 
     message = (
@@ -756,7 +1019,7 @@ async def unlock_connection(
         with anyio.move_on_after(ELICITATION_GRACE_SECONDS):
             await ctx.elicit_url(message, approval_url, uuid.uuid4().hex)
     except Exception as exc:  # noqa: BLE001 - elicitation is optional
-        log.info("url elicitation unavailable: %s", exc)
+        log.info("url elicitation unavailable (cause=%s)", type(exc).__name__)
 
     deadline = time.monotonic() + max(0, int(wait_seconds))
     while time.monotonic() < deadline:
@@ -797,8 +1060,152 @@ def list_db_info(ctx: Context, sub: Optional[str] = None) -> list[dict]:
     try:
         return meta.list_connections(subject)
     except Exception as e:
-        log.error(f"Failed to list db info for {subject}: {e}")
+        log.error("Failed to list db info (cause=%s)", type(e).__name__)
         raise e
+
+
+def configure_internal_listener() -> bool:
+    """Validate regional settings and prepare the dedicated unlock verifier."""
+    global _internal_listener_enabled, _internal_token_verifier
+    if INTERNAL_PORT == 0:
+        _internal_listener_enabled = False
+        _internal_token_verifier = None
+        return False
+    if INTERNAL_PORT < 0 or INTERNAL_PORT > 65535:
+        raise RuntimeError("YOMO_MCP_INTERNAL_PORT must be 0 or a valid TCP port")
+    if not REGION:
+        raise RuntimeError(
+            "YOMO_MCP_REGION is required when the internal listener is enabled"
+        )
+    if not AUTH_ENABLED:
+        raise RuntimeError(
+            "YOMO_MCP_RESOURCE_URL is required for a regional public MCP listener"
+        )
+    if not UNLOCK_AUDIENCE:
+        raise RuntimeError(
+            "YOMO_MCP_UNLOCK_AUDIENCE is required when the internal listener is enabled"
+        )
+    public_audience = (os.getenv("YOMO_MCP_AUDIENCE") or "").strip()
+    if not public_audience:
+        raise RuntimeError(
+            "YOMO_MCP_AUDIENCE is required when the internal listener is enabled: "
+            "without it the public listener cannot tell an admin token from an MCP "
+            "client token"
+        )
+    if public_audience == UNLOCK_AUDIENCE:
+        raise RuntimeError(
+            "YOMO_MCP_UNLOCK_AUDIENCE must differ from YOMO_MCP_AUDIENCE"
+        )
+    discovery_url = os.getenv(
+        "YOMO_MCP_OIDC_DISCOVERY_URL", mcp_auth.DEFAULT_DISCOVERY_URL
+    )
+    _internal_token_verifier = mcp_auth.OIDCTokenVerifier(
+        discovery_url, audience=UNLOCK_AUDIENCE
+    )
+    _internal_listener_enabled = True
+    return True
+
+
+async def run_regional_http_servers(
+    *, host: str, port: int, streamable_http_path: str
+) -> None:
+    """Serve public MCP and internal routes on separate ports in one process."""
+    import uvicorn
+
+    from starlette.responses import JSONResponse as StarletteJSONResponse
+
+    if INTERNAL_PORT == port:
+        raise RuntimeError("YOMO_MCP_INTERNAL_PORT must differ from the public port")
+
+    public_app = mcp.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        host=host,
+    )
+
+    async def healthz(_request: Request) -> Response:
+        if not _regional_app_ready.is_set():
+            return StarletteJSONResponse({"ok": False}, status_code=503)
+        return StarletteJSONResponse({"ok": True})
+
+    internal_app = Starlette(
+        routes=[
+            Route("/unlock", unlock_route, methods=["POST"]),
+            Route("/unlock-status", unlock_status_route, methods=["GET"]),
+            Route("/lock", lock_route, methods=["POST"]),
+            Route("/test-connection", test_connection_route, methods=["POST"]),
+            Route("/healthz", healthz, methods=["GET"]),
+        ]
+    )
+
+    class _NoSignalServer(uvicorn.Server):
+        """Uvicorn server that leaves signal handling to the caller.
+
+        Two servers share this process, so a single handler must set
+        ``should_exit`` on both; letting each capture SIGTERM/SIGINT would race.
+        """
+
+        def capture_signals(self):  # noqa: D102 - intentional no-op
+            # uvicorn runs `with self.capture_signals(): ...`, so this must
+            # return a context manager (returning None raises TypeError and
+            # crashes every regional startup).
+            return contextlib.nullcontext()
+
+    public_server = _NoSignalServer(
+        uvicorn.Config(
+            public_app,
+            host=host,
+            port=port,
+            log_level=mcp.settings.log_level.lower(),
+        )
+    )
+    internal_server = _NoSignalServer(
+        uvicorn.Config(
+            internal_app,
+            host="0.0.0.0",
+            port=INTERNAL_PORT,
+            log_level=mcp.settings.log_level.lower(),
+        )
+    )
+    servers = (public_server, internal_server)
+    tasks = [asyncio.create_task(server.serve()) for server in servers]
+
+    loop = asyncio.get_running_loop()
+    shutdown_requested = False
+
+    def _request_shutdown() -> None:
+        nonlocal shutdown_requested
+        shutdown_requested = True
+        for server in servers:
+            server.should_exit = True
+
+    installed_signals: list[signal.Signals] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError):  # non-main thread
+            signal.signal(sig, lambda *_: _request_shutdown())
+
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        # A listener that stops on its own is a failure; a stop we asked for
+        # (SIGTERM / scale-in) is a clean shutdown and must exit 0.
+        if not shutdown_requested:
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
+            raise RuntimeError("An MCP HTTP listener stopped unexpectedly")
+    finally:
+        _request_shutdown()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
 
 
 @mcp.tool(
@@ -829,7 +1236,7 @@ def list_db_users(ctx: Context, db_id: Optional[int] = None) -> list[dict]:
     try:
         return meta.list_connection_users(db_id)
     except Exception as e:
-        log.error(f"Failed to list db users for connection {db_id}: {e}")
+        log.error("Failed to list db users (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -848,7 +1255,7 @@ def show_databases(ctx: Context, user_id: Optional[int] = None) -> list[dict]:
     try:
         return tidb.show_databases()
     except Exception as e:
-        log.error(f"Failed to show databases for user {user_id}: {e}")
+        log.error("Failed to show databases (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -873,7 +1280,7 @@ def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -
     except CredentialLockedError:
         raise _locked_tool_error(user_id)
     except Exception as e:
-        log.error(f"Failed to switch database for user {user_id} to {db_name}: {e}")
+        log.error("Failed to switch database (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -892,7 +1299,7 @@ def show_tables(ctx: Context, user_id: Optional[int] = None) -> list[str]:
     try:
         return tidb.show_tables()
     except Exception as e:
-        log.error(f"Failed to show tables for user {user_id}: {e}")
+        log.error("Failed to show tables (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -912,9 +1319,7 @@ def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list
     try:
         return tidb.query(sql_stmt)
     except Exception as e:
-        log.error(
-            f"Failed to execute query sql for user {user_id}: {sql_stmt}, error: {e}"
-        )
+        log.error("Failed to execute query (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -936,9 +1341,7 @@ def db_execute(ctx: Context, sql_stmts, user_id: Optional[int] = None) -> list[d
         results = tidb.execute(sql_stmts)
         return results
     except Exception as e:
-        log.error(
-            f"Failed to execute operation sqls for user {user_id}: sqls: {sql_stmts}, error: {e}"
-        )
+        log.error("Failed to execute operation (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -960,7 +1363,7 @@ def db_create_user(
         fullname = tidb.create_user(username, password)
         return f"success, username: {fullname}"
     except Exception as e:
-        log.error(f"Failed to create database user {username} for user {user_id}: {e}")
+        log.error("Failed to create database user (cause=%s)", type(e).__name__)
         raise e
 
 
@@ -980,5 +1383,5 @@ def db_remove_user(ctx: Context, username: str, user_id: Optional[int] = None):
         tidb.remove_user(username)
         return f"success, deleted user with username {username}"
     except Exception as e:
-        log.error(f"Failed to remove database user {username} for user {user_id}: {e}")
+        log.error("Failed to remove database user (cause=%s)", type(e).__name__)
         raise e
