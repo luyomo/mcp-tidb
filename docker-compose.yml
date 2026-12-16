@@ -32,9 +32,15 @@ services:
       TIDB_PASSWORD: ${TIDB_PASSWORD:-}
       YOMO_MCP_META_DATABASE: ${YOMO_MCP_META_DATABASE:-yomo_mcp_meta}
       # --- OAuth 2.0 auth for the HTTP transport (this server is an RFC 9728 resource server) ---
-      # Setting YOMO_MCP_RESOURCE_URL enables auth: use this server's public URL
-      # WITHOUT any path (the MCP endpoint itself is /mcp). Leave empty to run
-      # unauthenticated (dev only). For production: https://mcp.tidbkit.com
+      # YOMO_MCP_RESOURCE_URL is REQUIRED: it is this server's public URL WITHOUT
+      # any path (the MCP endpoint itself is /mcp). If it is empty the server
+      # exits at startup with "streamable-http requires authentication", because a
+      # request carrying no token would otherwise skip the per-user ownership
+      # filter and could use any registered credential.
+      # For an unauthenticated LOCAL run only, leave it empty and append the
+      # opt-out flag to the image ENTRYPOINT:
+      #   command: ["--insecure-no-auth"]
+      # For production: https://mcp.tidbkit.com
       YOMO_MCP_RESOURCE_URL: ${YOMO_MCP_RESOURCE_URL:-}
       # Authorization server (Keycloak) discovery document. Optional: the code
       # default already points at the tidbkit realm, so this is only needed if the

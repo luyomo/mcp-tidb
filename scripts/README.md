@@ -165,7 +165,7 @@ re-attaches with the cached token, and the tools appear as usual.
 | `token refresh failed (…); starting a new login` then a long pause | Refresh token expired — read the URL from `~/.yomo-mcp/login-url.txt` and approve it. |
 | Can't find the approval URL in the client | It's in `~/.yomo-mcp/login-url.txt` (and on stderr). `cat ~/.yomo-mcp/login-url.txt`. |
 | Bridge exits immediately, no tools | Check Trae's MCP server log (stderr). The first line says why. |
-| Tools list is stale (missing `use_connection`) | You are talking to a different/older server. Confirm the `--url` value. |
+| Tools list is stale (missing `list_db_info`) | You are talking to a different/older server. Confirm the `--url` value. |
 
 Watch stderr for diagnostics; the bridge logs `connected to …`,
 `refreshed access token`, `upstream rejected the token; refreshing and retrying`,

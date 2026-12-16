@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { Connection, ConnectionTestResult } from '../types'
-import { Database, Eye, EyeOff, Key, Save, Trash } from './icons'
+import { AlertTriangle, Database, Eye, EyeOff, Key, Save, Trash } from './icons'
 import { SecretInput } from './SecretInput'
 
 export interface ConnectionFormState {
@@ -207,11 +207,23 @@ export function ConnectionForm({
         </label>
 
         <label className="field full">
-          <span>Description</span>
+          <span>
+            Description
+            {!value.description && (
+              <span className="pill warn">
+                <AlertTriangle width={12} height={12} /> No description
+              </span>
+            )}
+          </span>
           <input
             value={value.description}
             onChange={(e) => set('description', e.target.value)}
+            placeholder="e.g. read-only reporting for the yomo quiz dev cluster"
           />
+          <span className="hint">
+            The MCP server matches this text to pick the right connection, so a
+            clear description helps it choose correctly.
+          </span>
         </label>
       </div>
 
@@ -251,12 +263,23 @@ export function ConnectionForm({
               </div>
             </label>
             <label className="field">
-              <span>Description</span>
+              <span>
+                Description
+                {!value.user_description && (
+                  <span className="pill warn">
+                    <AlertTriangle width={12} height={12} /> No description
+                  </span>
+                )}
+              </span>
               <input
                 value={value.user_description}
                 onChange={(e) => set('user_description', e.target.value)}
-                placeholder="e.g. Read-only user for MCP server"
+                placeholder="e.g. read-only reporting for the yomo quiz dev cluster"
               />
+              <span className="hint">
+                Describe this database user and its cluster so the MCP server can
+                pick the right one.
+              </span>
             </label>
             <label className="field full">
               <span>Confirm passphrase</span>

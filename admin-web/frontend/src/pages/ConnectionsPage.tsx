@@ -17,6 +17,7 @@ import { SecretInput } from '../components/SecretInput'
 import { deriveKUser } from '../crypto/kdf'
 import type { Connection, ConnectionTestResult } from '../types'
 import {
+  AlertTriangle,
   Copy,
   Database,
   Key,
@@ -518,8 +519,14 @@ export function ConnectionsPage() {
                         <Copy width={12} height={12} />
                       </button>
                     </div>
-                    {connection.description && (
+                    {connection.description ? (
                       <div className="conn-desc">{connection.description}</div>
+                    ) : (
+                      <div className="conn-desc">
+                        <span className="pill warn">
+                          <AlertTriangle width={12} height={12} /> No description
+                        </span>
+                      </div>
                     )}
                     {testFor?.id === connection.id && (
                       <div className="test-inline">

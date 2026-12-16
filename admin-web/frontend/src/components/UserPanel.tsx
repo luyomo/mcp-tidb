@@ -217,7 +217,13 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                     <Copy width={12} height={12} />
                   </button>
                 </td>
-                <td>{user.description}</td>
+                <td>
+                  {user.description || (
+                    <span className="pill warn">
+                      <AlertTriangle width={12} height={12} /> No description
+                    </span>
+                  )}
+                </td>
                 <td className="right nowrap">
                   <button
                     onClick={() =>
@@ -309,7 +315,15 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                             />
                           </label>
                           <label className="field full">
-                            <span>Description</span>
+                            <span>
+                              Description
+                              {!editForm.description && (
+                                <span className="pill warn">
+                                  <AlertTriangle width={12} height={12} /> No
+                                  description
+                                </span>
+                              )}
+                            </span>
                             <input
                               value={editForm.description}
                               onChange={(event) =>
@@ -318,6 +332,7 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
                                   description: event.target.value,
                                 })
                               }
+                              placeholder="e.g. read-only reporting for the yomo quiz dev cluster"
                             />
                           </label>
                           {editForm.passphraseConfirm &&
@@ -430,12 +445,23 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
           </div>
         </label>
         <label className="field">
-          <span>Description</span>
+          <span>
+            Description
+            {!form.description && (
+              <span className="pill warn">
+                <AlertTriangle width={12} height={12} /> No description
+              </span>
+            )}
+          </span>
           <input
-            placeholder="e.g. Read-only user for MCP server"
+            placeholder="e.g. read-only reporting for the yomo quiz dev cluster"
             value={form.description}
             onChange={(e) => setForm({ ...form, description: e.target.value })}
           />
+          <span className="hint">
+            Describe this database user and its cluster so the MCP server can pick
+            the right one.
+          </span>
         </label>
       </div>
 

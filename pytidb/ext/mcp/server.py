@@ -196,21 +196,24 @@ class TiDBConnector:
 class ConnectionRegistry:
     def __init__(self, meta: MetaStore):
         self._meta = meta
-        self._connectors: dict[int, TiDBConnector] = {}
+        # Keyed by (sub, user_id): a connector is only ever reused for the same
+        # owner, so two callers can never share one user's database session.
+        self._connectors: dict[tuple[str, int], TiDBConnector] = {}
         self._lock = threading.Lock()
 
-    def get(self, user_id: int) -> TiDBConnector:
+    def get(self, sub: str, user_id: int) -> TiDBConnector:
+        key = (sub, user_id)
         with self._lock:
-            connector = self._connectors.get(user_id)
+            connector = self._connectors.get(key)
             if connector is None:
-                connector = self._connect(user_id)
-                self._connectors[user_id] = connector
+                connector = self._connect(sub, user_id)
+                self._connectors[key] = connector
             return connector
 
-    def switch_database(self, user_id: int, db_name: str) -> TiDBConnector:
+    def switch_database(self, sub: str, user_id: int, db_name: str) -> TiDBConnector:
         with self._lock:
-            self._drop(user_id)
-            target = self._meta.resolve(user_id)
+            self._drop(sub, user_id)
+            target = self._meta.resolve(user_id, sub=sub)
             connector = TiDBConnector(
                 host=target.endpoint,
                 port=target.port,
@@ -218,11 +221,11 @@ class ConnectionRegistry:
                 password=target.password,
                 database=db_name or target.db_name,
             )
-            self._connectors[user_id] = connector
+            self._connectors[(sub, user_id)] = connector
             return connector
 
-    def _connect(self, user_id: int) -> TiDBConnector:
-        target = self._meta.resolve(user_id)
+    def _connect(self, sub: str, user_id: int) -> TiDBConnector:
+        target = self._meta.resolve(user_id, sub=sub)
         return TiDBConnector(
             host=target.endpoint,
             port=target.port,
@@ -231,8 +234,8 @@ class ConnectionRegistry:
             database=target.db_name,
         )
 
-    def _drop(self, user_id: int) -> None:
-        connector = self._connectors.pop(user_id, None)
+    def _drop(self, sub: str, user_id: int) -> None:
+        connector = self._connectors.pop((sub, user_id), None)
         if connector is not None:
             connector.disconnect()
 
@@ -350,6 +353,19 @@ else:
 
 mcp_auth.configure_permissions(enabled=AUTH_ENABLED, overrides=TOOL_PERMISSIONS)
 
+#: Fail-closed guard for the HTTP transports (R37).  On stdio there is no bearer
+#: token, so ``sub`` is legitimately ``None``; on an HTTP transport running
+#: without authentication a missing ``sub`` would otherwise skip the ownership
+#: filter and let any caller reach any unlocked credential.  ``main()`` turns
+#: this on for streamable-http (unless ``--insecure-no-auth`` is given).
+_require_subject = False
+
+
+def configure_http_authentication(*, require_subject: bool) -> None:
+    """Require a caller ``sub`` on the HTTP transports (R37, fail closed)."""
+    global _require_subject
+    _require_subject = require_subject
+
 
 # MCP Server
 mcp = MCPServer(
@@ -362,17 +378,27 @@ Workflow:
   Call `list_db_info` to list the connection profiles you own. Each profile has an `id`.
 - Call `list_db_users(db_id=<id>)` to list the database users of a profile. Each user has an
   `id` that is the `user_id` used by every database operation below.
-- Call `use_connection(user_id=<id>)` once to select the database user for the session. After
-  that you can omit `user_id` on the database operations below; they default to the selected
-  connection. You can also pass `db_id` to `use_connection` to select a profile's first user.
 - Every database operation (db_query / db_execute / show_databases / show_tables /
-  switch_database / db_create_user / db_remove_user) accepts an optional `user_id`; when it is
-  omitted the session-selected connection is used. The operation opens a connection using that
-  user's profile and credentials.
+  switch_database / db_create_user / db_remove_user) accepts an optional `user_id`. When it is
+  omitted the server uses your only database user if you own exactly one in total; otherwise it
+  raises an error listing the candidates and asks you to pass `user_id`. The operation opens a
+  connection using that user's profile and credentials, and every result reports the `user_id`,
+  user name and cluster it ran as.
 - A credential can be **locked**: the server keeps the decrypted key only in memory for a
   limited time, so an operation may fail with a "locked" error. When that happens, call
   `unlock_connection` to get an `approval_url`, ask the user to open that link and approve
   (Keycloak sign-in + master passphrase), then retry the operation.
+
+Choosing the database user (there is no session state -- select per call):
+- Prefer the user's explicit choice. If they named a cluster, database or description, match it
+  against the `cluster_name`, `db_name`, `user_name`, and connection/user `description` fields
+  returned by `list_db_info` / `list_db_users`, and pass the matching `user_id`.
+- Apply least privilege: use a read-only user for reads and a writable user only for writes.
+- Among equally good matches, prefer a user that is already `unlocked` (see `unlocked` /
+  `expires_in` in `list_db_users`); otherwise pick the best match and call `unlock_connection`
+  for it.
+- If the choice is still ambiguous, ask the person which one to use -- always ask before any
+  write (db_execute / db_create_user / db_remove_user).
 
 Notice:
 - use TiDB instead of MySQL syntax for sql statements
@@ -851,99 +877,138 @@ def _locked_tool_error(user_id: Optional[int] = None) -> ToolError:
 
 # Tools
 
-#: Key under which `use_connection` stores the session-selected database user id in
-#: the connection's scratch state.  The state lives for the lifetime of the
-#: transport connection, so later tool calls on the same connection reuse it.
-SESSION_USER_ID_KEY = "yomo_mcp_user_id"
 
+def _caller_sub() -> Optional[str]:
+    """Return the authenticated caller's ``sub`` (``None`` on the stdio transport).
 
-def _session_state(ctx: Context) -> dict:
-    """Per-connection scratch state that persists across requests on this connection.
-
-    The SDK stores it on ``Connection.state``; ``Context`` exposes no public
-    ``connection`` accessor, so reach it through the underlying session.
+    ``None`` is only legitimate on stdio.  On the HTTP transports the server
+    fails closed (R37): without a subject the ownership filter would be skipped,
+    so every database tool refuses the call instead of reaching an arbitrary
+    unlocked credential.
     """
-    connection = getattr(ctx.request_context.session, "_connection", None)
-    if connection is None:
-        raise ToolError("Session state is unavailable on this transport.")
-    return connection.state
-
-
-def _selected_user_id(ctx: Context) -> Optional[int]:
-    """Return the database user id selected via `use_connection`, if any."""
-    return _session_state(ctx).get(SESSION_USER_ID_KEY)
-
-
-def _resolve_user_id(ctx: Context, user_id: Optional[int]) -> int:
-    """Return `user_id`, falling back to the session selection from `use_connection`."""
-    if user_id is None:
-        user_id = _selected_user_id(ctx)
-    if user_id is None:
+    sub = mcp_auth.current_subject()
+    if sub is None and _require_subject:
         raise ToolError(
-            "No connection selected. Call `use_connection(user_id=...)` first, "
-            "or pass `user_id` explicitly."
+            "Authentication required: no subject for this streamable-http request. "
+            "Set YOMO_MCP_RESOURCE_URL and send a bearer token (or run stdio "
+            "locally)."
         )
-    return user_id
+    return sub
 
 
-def _get_connector(ctx: Context, user_id: int) -> TiDBConnector:
-    """Resolve and open the connector for ``user_id``.
+def _caller_users(ctx: Context, sub: str) -> list[dict]:
+    """Return the credential rows the caller owns (id, cluster, database, user...)."""
+    meta: MetaStore = ctx.request_context.lifespan_context.meta
+    return meta.list_keys(sub)
 
-    Maps a locked credential (:class:`CredentialLockedError`) to a helpful
-    :class:`ToolError` that carries an approval link, instead of leaking the raw
-    "is locked" message to the model.
+
+def _format_candidates(rows: list[dict]) -> str:
+    """Render the caller's database users as a one-line candidate list."""
+    parts = []
+    for row in rows:
+        parts.append(
+            f"user_id={row.get('user_id')} "
+            f"(cluster={row.get('cluster_name') or '-'}, "
+            f"database={row.get('db_name') or '-'}, "
+            f"user={row.get('user_name') or '-'}, "
+            f"description={row.get('description') or 'none'})"
+        )
+    return "; ".join(parts)
+
+
+def _resolve_user_id(ctx: Context, sub: Optional[str], user_id: Optional[int]) -> int:
+    """Return the caller's database user id.
+
+    ``user_id`` wins when given.  Otherwise, when the caller owns exactly one
+    database user it is used, and when they own several a :class:`ToolError`
+    lists the candidates so the model can ask the person which one to use.  The
+    server never guesses among several users and never auto-picks "the only
+    unlocked one".
+    """
+    if user_id is not None:
+        return int(user_id)
+    if not sub:
+        raise ToolError(
+            "No authenticated subject; pass `user_id` explicitly to choose a connection."
+        )
+    rows = _caller_users(ctx, sub)
+    if not rows:
+        raise ToolError("You have no database users yet; create a connection first.")
+    if len(rows) == 1:
+        return int(rows[0]["user_id"])
+    raise ToolError(
+        f"You own {len(rows)} database users; pass `user_id` to choose one: "
+        f"{_format_candidates(rows)}"
+    )
+
+
+def _get_connector(ctx: Context, sub: Optional[str], user_id: int) -> TiDBConnector:
+    """Resolve and open the connector for the caller's ``user_id``.
+
+    The row must belong to ``sub`` (the ownership gate), so a foreign id fails
+    exactly like a missing one.  A locked credential
+    (:class:`CredentialLockedError`) maps to a helpful :class:`ToolError` that
+    carries an approval link instead of leaking the raw "is locked" message.
     """
     registry: ConnectionRegistry = ctx.request_context.lifespan_context.registry
     try:
-        return registry.get(user_id)
+        return registry.get(sub, user_id)
     except CredentialLockedError:
         raise _locked_tool_error(user_id)
+    except ValueError:
+        raise ToolError(f"No database user found with id {user_id}.")
+
+
+def _connection_context(ctx: Context, sub: Optional[str], user_id: int) -> dict:
+    """Which database user / cluster a tool ran as, for the tool result."""
+    meta: MetaStore = ctx.request_context.lifespan_context.meta
+    context: dict = {"user_id": user_id}
+    row = meta.get_connection_user(user_id, sub=sub)
+    if row is None:
+        return context
+    context["user_name"] = row.get("user_name")
+    profile = meta.get_connection(row["pt_id"], sub=sub)
+    if profile is not None:
+        context["cluster_name"] = profile.get("cluster_name")
+        context["db_name"] = profile.get("db_name")
+        context["region"] = profile.get("region")
+    return context
+
+
+def _annotate_unlock(rows: list[dict], sub: Optional[str]) -> list[dict]:
+    """Add ``unlocked`` + ``expires_in`` to each credential row (per caller)."""
+    if not sub:
+        return rows
+    store = get_unlock_store()
+    store.evict_expired()
+    unlocked = set(store.list_unlocked(sub))
+    expires_in = store.remaining_seconds(sub)
+    for row in rows:
+        row["unlocked"] = int(row["id"]) in unlocked
+        row["expires_in"] = expires_in if row["unlocked"] else None
+    return rows
 
 
 @mcp.tool(
     description="""
-    Select the database connection to use for the rest of this session (read-only).
+    List the database connection profiles owned by the current user (read-only).
 
-    After calling this, you can omit `user_id` on the database operation tools
-    (show_databases / show_tables / db_query / db_execute / switch_database /
-    db_create_user / db_remove_user); they default to the selected connection.
-
-    Pass either:
-    - `user_id`: a database user `id` returned by `list_db_users`, or
-    - `db_id`: a connection profile `id` returned by `list_db_info`; the profile's
-      first database user is selected.
-
-    Returns the selected connection info.
+    Returns one entry per profile with its `id`, `cluster_name`, `region`,
+    `db_name`, `db_type`, `description`, `endpoint` and `port`. Use the returned
+    `id` with `list_db_users` to get that profile's database users.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def use_connection(
-    ctx: Context,
-    user_id: Optional[int] = None,
-    db_id: Optional[int] = None,
-) -> dict:
+def list_db_info(ctx: Context) -> list[dict]:
     meta: MetaStore = ctx.request_context.lifespan_context.meta
-    if user_id is None and db_id is not None:
-        users = meta.list_connection_users(db_id)
-        if not users:
-            raise ToolError(f"No database users found for connection {db_id}.")
-        user_id = users[0]["id"]
-    if user_id is None:
-        raise ToolError("Provide `user_id` or `db_id` to select a connection.")
+    subject = _caller_sub()
+    if not subject:
+        raise ToolError("No authenticated subject; cannot list connection profiles.")
     try:
-        target = meta.resolve(user_id)
-    except CredentialLockedError:
-        raise _locked_tool_error(user_id)
+        return meta.list_connections(subject)
     except Exception as e:
-        raise ToolError(f"Could not resolve database user {user_id}: {e}")
-    _session_state(ctx)[SESSION_USER_ID_KEY] = user_id
-    return {
-        "user_id": user_id,
-        "db_name": target.db_name,
-        "db_type": target.db_type,
-        "endpoint": target.endpoint,
-        "port": target.port,
-    }
+        log.error("Failed to list db info (cause=%s)", type(e).__name__)
+        raise e
 
 
 @mcp.tool(
@@ -978,12 +1043,15 @@ async def unlock_connection(
     wait_seconds: int = 45,
 ) -> dict:
     wait_seconds = max(0, min(60, int(wait_seconds)))
-    sub = mcp_auth.current_subject()
+    sub = _caller_sub()
     if not sub:
         raise ToolError("No authenticated subject; cannot unlock credentials.")
 
     meta: MetaStore = ctx.request_context.lifespan_context.meta
     if user_id is not None:
+        # Ownership gate: never build an approval link for another user's row.
+        if meta.get_connection_user(int(user_id), sub=sub) is None:
+            raise ToolError(f"No database user found with id {user_id}.")
         targets = [int(user_id)]
     else:
         targets = [int(row["user_id"]) for row in meta.list_keys(sub)]
@@ -1047,27 +1115,6 @@ async def unlock_connection(
         "approval_url": approval_url,
         "message": message,
     }
-
-
-@mcp.tool(
-    description="""
-    List the database connection profiles owned by the current user (read-only).
-
-    Returns the connection info (id, db_name, db_type, description, endpoint, port).
-    Use the returned `id` with `list_db_users` to get the database users.
-    """
-)
-@mcp_auth.require_permissions(mcp_auth.READ)
-def list_db_info(ctx: Context, sub: Optional[str] = None) -> list[dict]:
-    meta = ctx.request_context.lifespan_context.meta
-    subject = sub or mcp_auth.current_subject()
-    if not subject:
-        raise RuntimeError("No authenticated subject available; pass `sub` explicitly.")
-    try:
-        return meta.list_connections(subject)
-    except Exception as e:
-        log.error("Failed to list db info (cause=%s)", type(e).__name__)
-        raise e
 
 
 def configure_internal_listener() -> bool:
@@ -1218,59 +1265,53 @@ async def run_regional_http_servers(
     description="""
     List all the database users registered for a connection profile (read-only).
 
-    `db_id` is the `id` returned by `list_db_info`. Use the returned `id` as the
-    `user_id` required by the other database operation tools.
-
-    `db_id` is optional; when omitted the profile of the connection selected with
-    `use_connection` is used.
+    `db_id` is required: it is the `id` returned by `list_db_info`. Use a
+    returned `id` as the `user_id` of the other database operation tools. Each
+    entry also reports `description` and whether the credential is currently
+    `unlocked` (with `expires_in`).
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def list_db_users(ctx: Context, db_id: Optional[int] = None) -> list[dict]:
+def list_db_users(ctx: Context, db_id: int) -> list[dict]:
     meta: MetaStore = ctx.request_context.lifespan_context.meta
-    if db_id is None:
-        user_id = _selected_user_id(ctx)
-        if user_id is None:
-            raise ToolError(
-                "Provide `db_id`, or call `use_connection(...)` to select a "
-                "connection first."
-            )
-        user = meta.get_connection_user(user_id)
-        if user is None:
-            raise ToolError(f"Could not resolve database user {user_id}.")
-        db_id = user["pt_id"]
+    sub = _caller_sub()
+    if meta.get_connection(db_id, sub=sub) is None:
+        raise ToolError(f"No connection found with id {db_id}.")
     try:
-        return meta.list_connection_users(db_id)
+        rows = meta.list_connection_users(db_id, sub=sub)
     except Exception as e:
         log.error("Failed to list db users (cause=%s)", type(e).__name__)
         raise e
+    return _annotate_unlock(rows, sub)
 
 
 @mcp.tool(
     description="""
     Show all databases reachable via the given database user.
 
-    `user_id` is optional; when omitted the connection selected with
-    `use_connection` is used.
+    `user_id` is optional: when omitted and you own exactly one database user it
+    is used; otherwise the call fails and lists your users so you can choose.
+    The result reports which user_id / user name / cluster it ran as.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def show_databases(ctx: Context, user_id: Optional[int] = None) -> list[dict]:
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb = _get_connector(ctx, user_id)
+def show_databases(ctx: Context, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
-        return tidb.show_databases()
+        rows = tidb.show_databases()
     except Exception as e:
         log.error("Failed to show databases (cause=%s)", type(e).__name__)
         raise e
+    return {"connection": _connection_context(ctx, sub, user_id), "result": rows}
 
 
 @mcp.tool(
     description="""
     Switch to a specific database for the given database user.
 
-    `user_id` is optional; when omitted the connection selected with
-    `use_connection` is used.
+    `user_id` is optional (see show_databases for how it is chosen).
 
     Note:
     - The user has already specified the database in the configuration, so you don't need to switch
@@ -1278,55 +1319,373 @@ def show_databases(ctx: Context, user_id: Optional[int] = None) -> list[dict]:
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -> None:
-    user_id = _resolve_user_id(ctx, user_id)
+def switch_database(ctx: Context, db_name: str, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
     registry: ConnectionRegistry = ctx.request_context.lifespan_context.registry
     try:
-        registry.switch_database(user_id, db_name)
+        registry.switch_database(sub, user_id, db_name)
     except CredentialLockedError:
         raise _locked_tool_error(user_id)
+    except ValueError:
+        raise ToolError(f"No database user found with id {user_id}.")
     except Exception as e:
         log.error("Failed to switch database (cause=%s)", type(e).__name__)
         raise e
+    return {"connection": _connection_context(ctx, sub, user_id), "db_name": db_name}
 
 
 @mcp.tool(
     description="""
     Show all tables in the database of the given database user.
 
-    `user_id` is optional; when omitted the connection selected with
-    `use_connection` is used.
+    `user_id` is optional (see show_databases for how it is chosen). The result
+    reports which user_id / user name / cluster it ran as.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def show_tables(ctx: Context, user_id: Optional[int] = None) -> list[str]:
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = _get_connector(ctx, user_id)
+def show_tables(ctx: Context, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
-        return tidb.show_tables()
+        rows = tidb.show_tables()
     except Exception as e:
         log.error("Failed to show tables (cause=%s)", type(e).__name__)
         raise e
+    return {"connection": _connection_context(ctx, sub, user_id), "result": rows}
+
+
+# db_query only requires tidb-mcp:read, so it must not be able to run a write
+# and bypass db_execute's tidb-mcp:write permission (R36).  Only a single
+# read-only statement is accepted: SELECT / SHOW / DESCRIBE / DESC / EXPLAIN /
+# WITH ... SELECT.  Statements are split on top-level semicolons after comments
+# and string literals are accounted for, so a smuggled second statement fails.
+_READ_ONLY_LEADING_KEYWORDS = {
+    "SELECT",
+    "SHOW",
+    "DESCRIBE",
+    "DESC",
+    "EXPLAIN",
+    "WITH",
+    "TABLE",
+    "VALUES",
+}
+_STATEMENT_KEYWORDS = _READ_ONLY_LEADING_KEYWORDS | {
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "MERGE",
+    "DROP",
+    "CREATE",
+    "ALTER",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "SET",
+    "CALL",
+    "LOAD",
+    "IMPORT",
+    "LOCK",
+    "UNLOCK",
+    "COMMIT",
+    "ROLLBACK",
+    "START",
+    "BEGIN",
+    "SAVEPOINT",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "FLUSH",
+    "USE",
+    "DO",
+    "HANDLER",
+    "PREPARE",
+    "EXECUTE",
+    "DEALLOCATE",
+}
+#: Every `EXPLAIN` statement's option tokens before the statement keyword.
+_EXPLAIN_OPTIONS = {
+    "ANALYZE",
+    "FORMAT",
+    "JSON",
+    "TREE",
+    "VERBOSE",
+    "TRADITIONAL",
+    "EXTENDED",
+    "PARTITIONS",
+}
+
+#: MySQL/TiDB execute the body of these comments, so they must be rejected
+#: outright (``/*+ ... */`` optimizer hints are comments and stay allowed).
+_EXECUTABLE_COMMENT_OPENERS = ("/*!", "/*m!", "/*t!")
+
+#: Read-looking constructs that still write or lock; rejected anywhere in the
+#: de-quoted statement (R36).  ``INTO @var`` is the user-variable form because
+#: ``@`` is not part of an identifier.
+_READ_ONLY_FORBIDDEN_PATTERNS = (
+    (re.compile(r"\bfor\s+update\b"), "FOR UPDATE"),
+    (re.compile(r"\bfor\s+share\b"), "FOR SHARE"),
+    (re.compile(r"\block\s+in\s+share\s+mode\b"), "LOCK IN SHARE MODE"),
+    (re.compile(r"\binto\s+outfile\b"), "INTO OUTFILE"),
+    (re.compile(r"\binto\s+dumpfile\b"), "INTO DUMPFILE"),
+    (re.compile(r"\binto\s+@"), "INTO @var"),
+)
+
+
+def _executable_comment_error(sql_stmt: str) -> Optional[str]:
+    """Reject statements carrying a ``/*!`` / ``/*M!`` / ``/*T!`` comment."""
+    lowered = sql_stmt.lower()
+    for opener in _EXECUTABLE_COMMENT_OPENERS:
+        if opener in lowered:
+            return (
+                "db_query rejects MySQL/TiDB executable comments (`/*!`, `/*M!`, "
+                "`/*T!`): the database runs their contents, so they can hide a "
+                "write. Use db_execute for writes."
+            )
+    return None
+
+
+def _strip_quoted(statement: str) -> str:
+    """Blank out ``'...'`` / ``"..."`` / `` `...` `` contents.
+
+    Quoted strings and identifiers must never be read as keywords, so their
+    bodies are replaced by a space before tokenising.  Backslashes escape the
+    next character inside ``'...'`` and ``"..."`` only; a backtick is escaped by
+    doubling it (MySQL/TiDB rules).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(statement)
+    quote: Optional[str] = None
+    while i < n:
+        ch = statement[i]
+        nxt = statement[i + 1] if i + 1 < n else ""
+        if quote is None:
+            if ch in ("'", '"', "`"):
+                quote = ch
+                out.append(" ")
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if quote != "`" and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "`" and nxt == "`":
+                i += 2
+                continue
+            quote = None
+            out.append(" ")
+        i += 1
+    return "".join(out)
+
+
+def _locking_read_error(statement: str) -> Optional[str]:
+    """Reject reads that take locks or write to files/variables (R36)."""
+    stripped = _strip_quoted(statement).lower()
+    for pattern, label in _READ_ONLY_FORBIDDEN_PATTERNS:
+        if pattern.search(stripped):
+            return (
+                f"db_query only runs plain read-only queries; `{label}` is not "
+                "allowed (use db_execute for writes)."
+            )
+    return None
+
+
+def _split_sql_statements(sql_stmt: str) -> list[str]:
+    """Split ``sql_stmt`` on top-level ``;`` (comments and literals respected)."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql_stmt)
+    quote: Optional[str] = None
+    while i < n:
+        ch = sql_stmt[i]
+        nxt = sql_stmt[i + 1] if i + 1 < n else ""
+        if quote is not None:
+            buf.append(ch)
+            # MySQL/TiDB: a backslash escapes the next char only inside '...'
+            # and "..." (never inside a backtick identifier).
+            if quote != "`" and ch == "\\" and i + 1 < n:
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "`" and nxt == "`":  # doubled backtick = literal `
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            # MySQL/TiDB: `--` starts a comment only when followed by whitespace
+            # or a control character (or end of input).  `--1` is two minus
+            # operators (TiDB runs `1 --1` as `1 - (-1)`), so the text after it
+            # must still be scanned -- otherwise a trailing `FOR UPDATE` /
+            # `INTO @v` / `DELETE` would be hidden from the guard.
+            after = sql_stmt[i + 2] if i + 2 < n else ""
+            if after == "" or after.isspace() or ord(after) < 0x20:
+                while i < n and sql_stmt[i] != "\n":
+                    i += 1
+                continue
+            # Not a comment: fall through and keep the '-' as an ordinary char.
+        if ch == "#":  # # line comment
+            while i < n and sql_stmt[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":  # /* block comment */
+            i += 2
+            while i + 1 < n and not (sql_stmt[i] == "*" and sql_stmt[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == ";":
+            statements.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    statements.append("".join(buf))
+    return [piece.strip() for piece in statements if piece.strip()]
+
+
+def _tokenize(statement: str) -> list[str]:
+    """Words plus parentheses, so ``WITH`` bodies can be skipped by depth."""
+    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[()]", statement)
+
+
+def _with_statement_keyword(tokens: list[str]) -> Optional[str]:
+    """The top-level statement keyword that follows a ``WITH`` CTE header."""
+    depth = 0
+    for token in tokens[1:]:
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and token.upper() in _STATEMENT_KEYWORDS:
+            return token.upper()
+    return None
+
+
+def _explain_read_only_error(tokens: list[str]) -> Optional[str]:
+    """Reject only ``EXPLAIN ANALYZE`` of a statement that writes.
+
+    ``EXPLAIN`` on its own merely plans the statement, so it is safe for any
+    statement; ``ANALYZE`` actually executes it, so a write must not slip
+    through the read-only gate that way.
+    """
+    analyze = False
+    inner: Optional[str] = None
+    for token in tokens[1:]:
+        upper = token.upper()
+        if upper in _EXPLAIN_OPTIONS:
+            if upper == "ANALYZE":
+                analyze = True
+            continue
+        if upper in _STATEMENT_KEYWORDS:
+            inner = upper
+            break
+    if inner is None or inner in _READ_ONLY_LEADING_KEYWORDS:
+        return None
+    if analyze:
+        return (
+            f"EXPLAIN ANALYZE executes the statement, so db_query refuses to run "
+            f"`{inner}`; use db_execute for writes."
+        )
+    return None  # EXPLAIN of a write only plans it; no data changes.
+
+
+def _read_only_query_error(sql_stmt: str) -> Optional[str]:
+    """Return why ``sql_stmt`` is not a single read-only statement, else ``None``."""
+    if not sql_stmt or not sql_stmt.strip():
+        return "The SQL statement is empty."
+    # Executable comments are checked first: the splitter drops them as comments,
+    # but TiDB runs their body (R36).
+    executable = _executable_comment_error(sql_stmt)
+    if executable:
+        return executable
+    statements = _split_sql_statements(sql_stmt)
+    if not statements:
+        return "The SQL statement is empty."
+    if len(statements) > 1:
+        return (
+            "db_query accepts a single read-only statement; multiple statements "
+            "are not allowed (use db_execute)."
+        )
+    locking = _locking_read_error(statements[0])
+    if locking:
+        return locking
+    # Blank quoted strings/identifiers first, so a quoted name is never read as
+    # the statement keyword (R36).
+    tokens = _tokenize(_strip_quoted(statements[0]))
+    if not tokens:
+        return "The SQL statement is empty."
+    first = tokens[0].upper()
+    if first == "EXPLAIN":
+        return _explain_read_only_error(tokens)
+    if first == "WITH":
+        inner = _with_statement_keyword(tokens)
+        if inner is None:
+            return (
+                "db_query could not find the statement after WITH; only "
+                "read-only queries are allowed."
+            )
+        if inner not in _READ_ONLY_LEADING_KEYWORDS:
+            return (
+                f"db_query only runs read-only queries; `{inner}` after WITH is "
+                f"not allowed (use db_execute)."
+            )
+        return None
+    if first in _READ_ONLY_LEADING_KEYWORDS:
+        return None
+    return (
+        "db_query only runs read-only queries (SELECT / SHOW / DESCRIBE / DESC / "
+        f"EXPLAIN / WITH ... SELECT); `{first}` is not allowed. Use db_execute "
+        "for writes."
+    )
 
 
 @mcp.tool(
     description="""
     Query data from TiDB database via SQL, best practices:
     - using LIMIT for SELECT statements to avoid too many rows returned
-    - using db_query to execute SELECT / SHOW / DESCRIBE / EXPLAIN ... read-only statements
-    - `user_id` (optional) selects the connection profile + credentials to run the query with;
-      it defaults to the connection selected with `use_connection`
+    - db_query runs exactly one READ-ONLY statement: SELECT / SHOW / DESCRIBE /
+      DESC / EXPLAIN / WITH ... SELECT. Any write (INSERT / UPDATE / DELETE /
+      DROP / CREATE / GRANT ...), an executable comment (`/*!`), a locking read
+      (FOR UPDATE / LOCK IN SHARE MODE) or multiple statements is rejected; use
+      db_execute for those.
+    - `user_id` (optional) is the database user to run the query as; when omitted
+      and you own exactly one user it is used, otherwise the call fails and lists
+      your users. The result reports which user_id / user name / cluster it ran as.
+    - Prefer a least-privileged, read-only database user for reads: the SQL guard
+      is only a second line of defence, the read-only grant is the first.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.READ)
-def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list[dict]:
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = _get_connector(ctx, user_id)
+def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    error = _read_only_query_error(sql_stmt)
+    if error:
+        raise ToolError(error)
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
-        return tidb.query(sql_stmt)
+        rows = tidb.query(sql_stmt)
     except Exception as e:
         log.error("Failed to execute query (cause=%s)", type(e).__name__)
         raise e
+    return {"connection": _connection_context(ctx, sub, user_id), "result": rows}
 
 
 @mcp.tool(
@@ -1335,59 +1694,67 @@ def db_query(ctx: Context, sql_stmt: str, user_id: Optional[int] = None) -> list
     - sql_stmts can be a sql statement string or a array of sql statement strings
     - using db_execute to execute INSERT / UPDATE / DELETE / CREATE / DROP ... statements
     - the sql statements will be executed in the same transaction
-    - `user_id` (optional) selects the connection profile + credentials to run the statements with;
-      it defaults to the connection selected with `use_connection`
+    - `user_id` (optional) is the database user to run the statements as; when
+      omitted and you own exactly one user it is used. The result reports which
+      user_id / user name / cluster it ran as.
     """
 )
 @mcp_auth.require_permissions(mcp_auth.WRITE, mcp_auth.ADMIN)
-def db_execute(ctx: Context, sql_stmts, user_id: Optional[int] = None) -> list[dict]:
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = _get_connector(ctx, user_id)
+def db_execute(ctx: Context, sql_stmts, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
         results = tidb.execute(sql_stmts)
-        return results
     except Exception as e:
         log.error("Failed to execute operation (cause=%s)", type(e).__name__)
         raise e
+    return {"connection": _connection_context(ctx, sub, user_id), "result": results}
 
 
 @mcp.tool(
     description="""
-    Create a new database user, will return the username with prefix
+    Create a new database user, will return the username with prefix.
 
-    `user_id` is optional; when omitted the connection selected with
-    `use_connection` is used.
+    `user_id` is optional (see show_databases for how it is chosen).
     """
 )
 @mcp_auth.require_permissions(mcp_auth.ADMIN)
 def db_create_user(
     ctx: Context, username: str, password: str, user_id: Optional[int] = None
-) -> str:
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = _get_connector(ctx, user_id)
+) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
         fullname = tidb.create_user(username, password)
-        return f"success, username: {fullname}"
     except Exception as e:
         log.error("Failed to create database user (cause=%s)", type(e).__name__)
         raise e
+    return {
+        "connection": _connection_context(ctx, sub, user_id),
+        "result": f"success, username: {fullname}",
+    }
 
 
 @mcp.tool(
     description="""
     Remove a database user in TiDB cluster.
 
-    `user_id` is optional; when omitted the connection selected with
-    `use_connection` is used.
+    `user_id` is optional (see show_databases for how it is chosen).
     """
 )
 @mcp_auth.require_permissions(mcp_auth.ADMIN)
-def db_remove_user(ctx: Context, username: str, user_id: Optional[int] = None):
-    user_id = _resolve_user_id(ctx, user_id)
-    tidb: TiDBConnector = _get_connector(ctx, user_id)
+def db_remove_user(ctx: Context, username: str, user_id: Optional[int] = None) -> dict:
+    sub = _caller_sub()
+    user_id = _resolve_user_id(ctx, sub, user_id)
+    tidb: TiDBConnector = _get_connector(ctx, sub, user_id)
     try:
         tidb.remove_user(username)
-        return f"success, deleted user with username {username}"
     except Exception as e:
         log.error("Failed to remove database user (cause=%s)", type(e).__name__)
         raise e
+    return {
+        "connection": _connection_context(ctx, sub, user_id),
+        "result": f"success, deleted user with username {username}",
+    }

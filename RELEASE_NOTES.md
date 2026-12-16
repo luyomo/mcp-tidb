@@ -25,20 +25,21 @@ This release turns `pytidb`'s MCP support into a deployable, multi-tenant **`yom
 ### yomo MCP server
 
 - Migrated the server from FastMCP to `MCPServer` and bumped the `mcp` dependency to 2.x ([1ca88ac](file:///home/ubuntu/workspace/tidb-mcp/pytidb/ext/mcp/server.py)).
-- Added the `yomo-mcp-server` CLI with `--transport {stdio,streamable-http}`, `--host`, `--port`, `--path`.
+- Added the `yomo-mcp-server` CLI with `--transport {stdio,streamable-http}`, `--host`, `--port`, `--path`, `--insecure-no-auth`.
 - Added `Dockerfile` and `docker-compose.yml` for running the Streamable HTTP server.
 - Renamed the server/tooling to **yomo MCP**.
 
 ### Authentication & authorization
 
 - The Streamable HTTP transport can run as an **OAuth 2.0 resource server** (RFC 9728). Set `YOMO_MCP_RESOURCE_URL` to enable it; unauthenticated requests get `401` + a `WWW-Authenticate` header pointing at the protected-resource metadata, so OAuth-capable clients start the PKCE flow automatically.
+- The Streamable HTTP transport **fails closed**: without `YOMO_MCP_RESOURCE_URL` the server refuses to start unless `--insecure-no-auth` is passed (local tests only), and with the guard on a request that carries no subject cannot resolve any credential.
 - Access tokens are verified against a Keycloak realm (`iss` / `aud` / scopes).
 - **Per-tool permissions** via OAuth scopes and Keycloak roles: reads (`show_databases`, `switch_database`, `show_tables`, `db_query`) require `tidb-mcp:read`; `db_execute` requires `tidb-mcp:write`/`tidb-mcp:admin`; `db_create_user`/`db_remove_user` require `tidb-mcp:admin`.
 
 ### Per-user connection registry
 
 - Connection profiles and database users are scoped to the OIDC `sub`, giving multi-user isolation.
-- 10 tools are exposed (see [Tools](#tools-exposed)); every database operation accepts an optional `user_id` and defaults to the connection selected with `use_connection`.
+- 9 tools are exposed (see [Tools](#tools-exposed)); every database operation takes an optional `user_id`, used automatically when you own exactly one database user and otherwise shown as a candidate list to choose from.
 
 ### Credential protection (two-layer envelope)
 
@@ -140,13 +141,12 @@ Cursor / VS Code: register `https://mcp.tidbkit.com/mcp` as a Streamable HTTP/re
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `use_connection` | `user_id`, `db_id` | Select the connection for the session; later tools default to it |
-| `list_db_info` | `sub` | List the connection profiles you own |
-| `list_db_users` | `db_id` | List a profile's database users (`id` = `user_id`) |
+| `list_db_info` | — | List the connection profiles you own |
+| `list_db_users` | `db_id` | List a profile's database users (`id` = `user_id`), with descriptions and unlock state |
 | `show_databases` | `user_id` | List reachable databases |
 | `switch_database` | `db_name`, `user_id` | Switch the current database |
 | `show_tables` | `user_id` | List tables in the user's database |
-| `db_query` | `sql_stmt`, `user_id` | Read-only SQL (SELECT / SHOW / DESCRIBE / EXPLAIN) |
+| `db_query` | `sql_stmt`, `user_id` | Read-only SQL: one SELECT / SHOW / DESCRIBE / DESC / EXPLAIN / WITH ... SELECT statement |
 | `db_execute` | `sql_stmts`, `user_id` | INSERT / UPDATE / DELETE / CREATE / DROP (single transaction) |
 | `db_create_user` | `username`, `password`, `user_id` | Create a database user |
 | `db_remove_user` | `username`, `user_id` | Remove a database user |
@@ -155,6 +155,7 @@ Cursor / VS Code: register `https://mcp.tidbkit.com/mcp` as a Streamable HTTP/re
 
 ## Upgrade / operator notes
 
+- The `use_connection` tool was removed: the sessionless Streamable HTTP protocol cannot keep a per-session selection, so pass `user_id` to each database tool (it is used automatically when you own exactly one database user).
 - Apply `docs/ddl/yomo_mcp_meta.sql` before first use; it now creates the `connection_users` envelope columns and the `user_keys` table in one pass (there are no separate migration files).
 - Set identical `K_SERVER_V1` and `ACTIVE_SERVER_KEY_VERSION` on both the admin API and the MCP server, and keep the `K_SERVER_V*` keys stable, or stored credentials can no longer be decrypted.
-- `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `streamable-http` only.
+- `stdio` runs unauthenticated by design (it cannot carry credentials); authentication is enforced on `streamable-http` only. To run `streamable-http` without authentication locally (for tests), pass `--insecure-no-auth`; without it the server refuses to start when `YOMO_MCP_RESOURCE_URL` is unset.

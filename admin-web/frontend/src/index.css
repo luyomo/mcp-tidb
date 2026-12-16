@@ -128,6 +128,18 @@ a {
   text-align: left;
 }
 
+.pill.warn {
+  border-color: rgba(245, 158, 11, 0.4);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
 .row-test {
   margin-top: 6px;
 }

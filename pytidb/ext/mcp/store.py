@@ -318,17 +318,26 @@ class MetaStore:
             params,
         ).to_list()
 
-    def get_connection(self, db_id: int) -> Optional[dict]:
-        """Return a single connection profile by id, or ``None``."""
-        region_clause = ""
+    def get_connection(
+        self, db_id: int, *, sub: Optional[str] = None
+    ) -> Optional[dict]:
+        """Return a single connection profile by id, or ``None``.
+
+        When ``sub`` is given the profile must belong to that owner, so a
+        foreign id resolves to ``None`` exactly like a missing one.
+        """
+        clauses = ""
         params: dict[str, object] = {"id": db_id}
+        if sub is not None:
+            clauses += " AND sub = :sub"
+            params["sub"] = sub
         if self._region:
-            region_clause = " AND (region = :region OR is_public = 1)"
+            clauses += " AND (region = :region OR is_public = 1)"
             params["region"] = self._region
         rows = self._client.query(
             "SELECT id, sub, cluster_name, db_name, db_type, description, "
             "endpoint, port, region, is_public "
-            f"FROM connections WHERE id = :id{region_clause}",
+            f"FROM connections WHERE id = :id{clauses}",
             params,
         ).to_list()
         return rows[0] if rows else None
@@ -342,37 +351,59 @@ class MetaStore:
             raise RuntimeError("deployment_info must contain exactly one row with id=1")
         return str(rows[0]["region"])
 
-    def get_connection_user(self, user_id: int) -> Optional[dict]:
-        """Return a single database user row (including ``pt_id``), or ``None``."""
-        region_clause = ""
+    def get_connection_user(
+        self, user_id: int, *, sub: Optional[str] = None
+    ) -> Optional[dict]:
+        """Return a single database user row (including ``pt_id``), or ``None``.
+
+        When ``sub`` is given the row's profile must belong to that owner, so a
+        foreign id resolves to ``None`` exactly like a missing one.
+        """
+        clauses = ""
         params: dict[str, object] = {"id": user_id}
+        if sub is not None:
+            clauses += " AND c.sub = :sub"
+            params["sub"] = sub
         if self._region:
-            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            clauses += " AND (c.region = :region OR c.is_public = 1)"
             params["region"] = self._region
         rows = self._client.query(
             "SELECT u.id, u.pt_id, u.user_name, u.description "
             "FROM connection_users u JOIN connections c ON c.id = u.pt_id "
-            f"WHERE u.id = :id{region_clause}",
+            f"WHERE u.id = :id{clauses}",
             params,
         ).to_list()
         return rows[0] if rows else None
 
-    def list_connection_users(self, db_id: int) -> list[dict]:
-        """List the database users of a connection profile (credentials omitted)."""
-        region_clause = ""
+    def list_connection_users(
+        self, db_id: int, *, sub: Optional[str] = None
+    ) -> list[dict]:
+        """List the database users of a connection profile (credentials omitted).
+
+        When ``sub`` is given the profile must belong to that owner, so a
+        foreign ``db_id`` returns an empty list exactly like an empty profile.
+        """
+        clauses = ""
         params: dict[str, object] = {"pt_id": db_id}
+        if sub is not None:
+            clauses += " AND c.sub = :sub"
+            params["sub"] = sub
         if self._region:
-            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            clauses += " AND (c.region = :region OR c.is_public = 1)"
             params["region"] = self._region
         return self._client.query(
             "SELECT u.id, u.pt_id, u.user_name, u.description "
             "FROM connection_users u JOIN connections c ON c.id = u.pt_id "
-            f"WHERE u.pt_id = :pt_id{region_clause} ORDER BY u.id",
+            f"WHERE u.pt_id = :pt_id{clauses} ORDER BY u.id",
             params,
         ).to_list()
 
     def resolve(
-        self, user_id: int, *, k_user: Optional[bytes] = None
+        self,
+        user_id: int,
+        *,
+        k_user: Optional[bytes] = None,
+        sub: Optional[str] = None,
     ) -> TargetConnection:
         """Resolve a database user id into the info needed to connect.
 
@@ -380,18 +411,25 @@ class MetaStore:
         the cached user key / a shared unlock record; if neither is available it
         raises :class:`CredentialLockedError` so the caller can prompt for an
         unlock.
+
+        When ``sub`` is given the row's profile must belong to that owner, so a
+        foreign id raises the same "not found" error as a missing one (the row
+        is never opened).
         """
-        region_clause = ""
+        clauses = ""
         params: dict[str, object] = {"user_id": user_id}
+        if sub is not None:
+            clauses += " AND c.sub = :sub"
+            params["sub"] = sub
         if self._region:
-            region_clause = " AND (c.region = :region OR c.is_public = 1)"
+            clauses += " AND (c.region = :region OR c.is_public = 1)"
             params["region"] = self._region
         rows = self._client.query(
             "SELECT u.id AS user_id, u.pt_id, u.user_name, "
             "       u.cred_key_version, u.hkdf_salt, u.aes_nonce, u.ciphertext, "
             "       c.sub, c.endpoint, c.port, c.db_name, c.db_type "
             "FROM connection_users u JOIN connections c ON u.pt_id = c.id "
-            f"WHERE u.id = :user_id{region_clause}",
+            f"WHERE u.id = :user_id{clauses}",
             params,
         ).to_list()
         if not rows:

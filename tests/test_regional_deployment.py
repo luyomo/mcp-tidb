@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import io
 import ipaddress
 import os
@@ -1062,3 +1063,517 @@ def test_tfvars_examples_use_the_starter_user_prefix():
         ).read_text()
         assert '"<PREFIX>.mcp_meta"' in text, env
         assert '= "mcp_meta"' not in text, env
+
+
+# --- R35: cross-user ownership gate ----------------------------------------
+
+
+def _row(
+    *,
+    sub,
+    user_id,
+    pt_id,
+    user_name="app",
+    description="",
+    cluster_name="c1",
+    db_name="appdb",
+    region="us-east-1",
+    endpoint="h",
+    port=4000,
+    db_type="tidb",
+):
+    return {
+        "sub": sub,
+        "user_id": user_id,
+        "pt_id": pt_id,
+        "user_name": user_name,
+        "description": description,
+        "cluster_name": cluster_name,
+        "db_name": db_name,
+        "region": region,
+        "endpoint": endpoint,
+        "port": port,
+        "db_type": db_type,
+    }
+
+
+def _profile(r):
+    return {
+        "id": r["pt_id"],
+        "sub": r["sub"],
+        "cluster_name": r["cluster_name"],
+        "db_name": r["db_name"],
+        "db_type": r["db_type"],
+        "description": r["description"],
+        "endpoint": r["endpoint"],
+        "port": r["port"],
+        "region": r["region"],
+        "is_public": 0,
+    }
+
+
+class _FakeMeta:
+    """MetaStore stand-in that enforces the sub ownership gate (R35)."""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.seen_subs: list[object] = []
+
+    def list_connections(self, sub=None):
+        self.seen_subs.append(sub)
+        return [_profile(r) for r in self._rows if sub is None or r["sub"] == sub]
+
+    def get_connection(self, db_id, *, sub=None):
+        self.seen_subs.append(sub)
+        for r in self._rows:
+            if r["pt_id"] == db_id and (sub is None or r["sub"] == sub):
+                return _profile(r)
+        return None
+
+    def get_connection_user(self, user_id, *, sub=None):
+        self.seen_subs.append(sub)
+        for r in self._rows:
+            if r["user_id"] == user_id and (sub is None or r["sub"] == sub):
+                return {
+                    "id": r["user_id"],
+                    "pt_id": r["pt_id"],
+                    "user_name": r["user_name"],
+                    "description": r["description"],
+                }
+        return None
+
+    def list_connection_users(self, db_id, *, sub=None):
+        self.seen_subs.append(sub)
+        return [
+            {
+                "id": r["user_id"],
+                "pt_id": r["pt_id"],
+                "user_name": r["user_name"],
+                "description": r["description"],
+            }
+            for r in self._rows
+            if r["pt_id"] == db_id and (sub is None or r["sub"] == sub)
+        ]
+
+    def list_keys(self, sub, *, include_pending=False):
+        self.seen_subs.append(sub)
+        return [
+            {
+                "user_id": r["user_id"],
+                "pt_id": r["pt_id"],
+                "user_name": r["user_name"],
+                "description": r["description"],
+                "cluster_name": r["cluster_name"],
+                "db_name": r["db_name"],
+                "db_type": r["db_type"],
+            }
+            for r in self._rows
+            if r["sub"] == sub
+        ]
+
+
+class _FakeConnector:
+    def __init__(self, user_id):
+        self.user_id = user_id
+        self.calls: list = []
+
+    def show_databases(self):
+        self.calls.append("show_databases")
+        return [{"Database": "appdb"}]
+
+    def show_tables(self):
+        self.calls.append("show_tables")
+        return ["t1"]
+
+    def query(self, sql):
+        self.calls.append(("query", sql))
+        return [{"n": 1}]
+
+    def execute(self, sqls):
+        self.calls.append(("execute", sqls))
+        return [{"ok": True}]
+
+    def create_user(self, username, password):
+        self.calls.append(("create_user", username))
+        return f"prefix.{username}"
+
+    def remove_user(self, username):
+        self.calls.append(("remove_user", username))
+
+
+class _FakeRegistry:
+    """ConnectionRegistry stand-in mirroring the ``(sub, user_id)`` gate."""
+
+    def __init__(self, meta):
+        self._meta = meta
+        self.connectors: dict = {}
+
+    def _owned(self, sub, user_id):
+        if self._meta.get_connection_user(user_id, sub=sub) is None:
+            raise ValueError(f"No database user found with id {user_id}")
+        return self.connectors.setdefault((sub, user_id), _FakeConnector(user_id))
+
+    def get(self, sub, user_id):
+        return self._owned(sub, user_id)
+
+    def switch_database(self, sub, user_id, db_name):
+        return self._owned(sub, user_id)
+
+
+class _FakeCtx:
+    def __init__(self, meta, registry):
+        self.request_context = types.SimpleNamespace(
+            lifespan_context=types.SimpleNamespace(meta=meta, registry=registry)
+        )
+
+
+def _ctx(rows):
+    meta = _FakeMeta(rows)
+    return _FakeCtx(meta, _FakeRegistry(meta)), meta
+
+
+def _as_user(monkeypatch, sub):
+    # Every tool reads the caller's sub via ``mcp_auth.current_subject``.
+    monkeypatch.setattr(server.mcp_auth, "current_subject", lambda: sub)
+    # Permission enforcement is transport/AUTH_ENABLED dependent; keep it off so
+    # these tests exercise the ownership gate, not the scope check.
+    monkeypatch.setattr(server.mcp_auth, "_enforcement_enabled", False)
+
+
+ROWS_AB = [
+    _row(sub="user-a", user_id=101, pt_id=1, cluster_name="a-cluster"),
+    _row(sub="user-b", user_id=202, pt_id=2, cluster_name="b-cluster"),
+]
+
+
+def test_meta_store_gates_every_read_by_sub():
+    """R35: each read method adds ``sub`` (or ``c.sub``) to the SQL + params."""
+    store, client = _meta_store("us-east-1")
+
+    store.get_connection(7, sub="user-a")
+    sql, params = client.calls[-1]
+    assert "sub = :sub" in sql and params["sub"] == "user-a"
+
+    store.get_connection_user(7, sub="user-a")
+    sql, params = client.calls[-1]
+    assert "c.sub = :sub" in sql and params["sub"] == "user-a"
+
+    store.list_connection_users(7, sub="user-a")
+    sql, params = client.calls[-1]
+    assert "c.sub = :sub" in sql and params["sub"] == "user-a"
+
+    with pytest.raises(ValueError, match="No database user found with id 7"):
+        store.resolve(7, sub="user-a")
+    sql, params = client.calls[-1]
+    assert "c.sub = :sub" in sql and params["sub"] == "user-a"
+
+
+def test_meta_store_foreign_and_missing_ids_share_the_not_found_error():
+    """R35: a foreign id fails exactly like a missing one (no row is opened)."""
+    store, _ = _meta_store(None)
+    with pytest.raises(ValueError) as foreign:
+        store.resolve(7, sub="user-b")
+    with pytest.raises(ValueError) as missing:
+        store.resolve(7)
+    assert str(foreign.value) == str(missing.value)
+    assert str(missing.value) == "No database user found with id 7"
+
+
+def test_tools_reject_a_foreign_user_id(monkeypatch):
+    """R35: B cannot use A's user id on any database tool."""
+    ctx, meta = _ctx(ROWS_AB)
+    _as_user(monkeypatch, "user-b")
+    calls = (
+        lambda: server.show_databases(ctx, 101),
+        lambda: server.switch_database(ctx, "appdb", 101),
+        lambda: server.show_tables(ctx, 101),
+        lambda: server.db_query(ctx, "SELECT 1", 101),
+        lambda: server.db_execute(ctx, "DELETE FROM t", 101),
+        lambda: server.db_create_user(ctx, "u", "p", 101),
+        lambda: server.db_remove_user(ctx, "u", 101),
+    )
+    for call in calls:
+        with pytest.raises(
+            server.ToolError, match="No database user found with id 101"
+        ):
+            call()
+    # The gate is what rejected it: the store was only ever asked as the caller.
+    assert set(meta.seen_subs) == {"user-b"}
+
+
+def test_owner_can_use_their_own_user_id(monkeypatch):
+    """R35 (control): A's own id still works and reports the running user."""
+    ctx, meta = _ctx(ROWS_AB)
+    _as_user(monkeypatch, "user-a")
+    out = server.show_databases(ctx, 101)
+    assert out["connection"]["user_id"] == 101
+    assert out["connection"]["cluster_name"] == "a-cluster"
+    assert out["result"] == [{"Database": "appdb"}]
+    assert "user-a" in meta.seen_subs and "user-b" not in meta.seen_subs
+
+
+def test_list_tools_hide_foreign_rows(monkeypatch):
+    """R35: list_db_info / list_db_users never expose another owner's rows."""
+    ctx, _ = _ctx(ROWS_AB)
+    _as_user(monkeypatch, "user-b")
+    infos = server.list_db_info(ctx)
+    assert [row["id"] for row in infos] == [2]
+    assert [row["cluster_name"] for row in infos] == ["b-cluster"]
+    # A's db_id is invisible -> the same "not found" as a missing id.
+    with pytest.raises(server.ToolError, match="No connection found with id 1"):
+        server.list_db_users(ctx, 1)
+    # B's own db_id works and still carries the selection fields.
+    users = server.list_db_users(ctx, 2)
+    assert [u["id"] for u in users] == [202]
+    assert users[0]["unlocked"] is False
+    assert users[0]["expires_in"] is None
+
+
+# --- R34: no session state; explicit per-call selection ---------------------
+
+
+def test_use_connection_and_session_state_are_removed():
+    """R34: the session-selection tool and its state are gone entirely."""
+    assert not hasattr(server, "use_connection")
+    assert not hasattr(server, "SESSION_USER_ID_KEY")
+    assert not hasattr(server, "_selected_user_id")
+
+
+def test_list_db_info_has_no_sub_parameter():
+    """R34: list_db_info always uses the caller's own subject."""
+    params = inspect.signature(server.list_db_info).parameters
+    assert list(params) == ["ctx"]
+    assert "sub" not in params
+
+
+def test_list_db_users_requires_db_id():
+    """R34: list_db_users takes a required db_id (no implicit default user)."""
+    params = inspect.signature(server.list_db_users).parameters
+    assert params["db_id"].default is inspect.Parameter.empty
+
+
+def test_single_user_default_and_multi_user_error(monkeypatch):
+    """R34: one owned user is used by default; several require an explicit id."""
+    _as_user(monkeypatch, "user-a")
+
+    one_ctx, _ = _ctx([_row(sub="user-a", user_id=101, pt_id=1)])
+    out = server.show_databases(one_ctx)
+    assert out["connection"]["user_id"] == 101
+
+    many_ctx, _ = _ctx(
+        [
+            _row(sub="user-a", user_id=101, pt_id=1, cluster_name="a-cluster"),
+            _row(sub="user-a", user_id=102, pt_id=2, cluster_name="b-cluster"),
+        ]
+    )
+    with pytest.raises(server.ToolError) as err:
+        server.show_databases(many_ctx)
+    message = str(err.value)
+    assert "pass `user_id` to choose one" in message
+    assert "user_id=101" in message and "user_id=102" in message
+
+
+def test_two_requests_with_explicit_user_id_both_work(monkeypatch):
+    """R34: two separate (stateless) requests both work with an explicit id."""
+    _as_user(monkeypatch, "user-a")
+    for _ in range(2):
+        ctx, _ = _ctx([_row(sub="user-a", user_id=101, pt_id=1)])
+        out = server.show_databases(ctx, 101)
+        assert out["connection"]["user_id"] == 101
+        assert out["result"] == [{"Database": "appdb"}]
+
+
+# --- R36: db_query is read-only --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1",
+        "SELECT * FROM t LIMIT 1",
+        "SHOW TABLES",
+        "DESCRIBE t",
+        "DESC t",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN DELETE FROM t",  # plans a write, does not run it
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "-- a comment\nSELECT 1;",
+        "SELECT 1 /* trailing comment */",
+    ],
+)
+def test_read_only_query_accepts_reads(sql):
+    assert server._read_only_query_error(sql) is None
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1",
+        "DELETE FROM t",
+        "CREATE TABLE t (id INT)",
+        "DROP TABLE t",
+        "EXPLAIN ANALYZE DELETE FROM t",  # ANALYZE actually runs the write
+        "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+        "SELECT 1; DROP TABLE t",
+        "SELECT 1; SELECT 2",
+    ],
+)
+def test_read_only_query_rejects_writes_and_multi_statements(sql):
+    assert server._read_only_query_error(sql) is not None
+
+
+def test_db_query_rejects_a_write_before_connecting(monkeypatch):
+    """R36: a smuggled write is rejected before any credential is resolved."""
+    ctx, meta = _ctx([_row(sub="user-a", user_id=101, pt_id=1)])
+    _as_user(monkeypatch, "user-a")
+    with pytest.raises(server.ToolError):
+        server.db_query(ctx, "SELECT 1; DROP TABLE t", 101)
+    assert meta.seen_subs == []
+
+
+# --- R36 (reopen): the guard matches what TiDB actually executes ------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # (1) executable comments: TiDB runs their body, so `SELECT 1 /*!...*/`
+        # is not a read.
+        "SELECT 1 /*! + 1 */",
+        "/*!DELETE FROM t WHERE id IN (*/ SELECT id FROM t",
+        "SELECT id FROM t /*T! UNION SELECT 1 */",
+        "/*M!DELETE FROM t */ SELECT 1",
+        # (2) a quoted identifier must not be read as the statement keyword.
+        "WITH `select` AS (SELECT 1) DELETE FROM t",
+        'WITH "delete" AS (SELECT 1) DELETE FROM t',
+        # (3) locking reads / file writes / user-variable writes.
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t FOR SHARE",
+        "SELECT * FROM t LOCK IN SHARE MODE",
+        "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+        "SELECT * FROM t INTO DUMPFILE '/tmp/x'",
+        "SELECT 1 INTO @a",
+    ],
+)
+def test_read_only_query_rejects_r36_bypasses(sql):
+    assert server._read_only_query_error(sql) is not None
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT `select` FROM t",
+        "SELECT * FROM `order` WHERE id = 1",
+        "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",  # optimizer hint stays allowed
+        "WITH `cte` AS (SELECT 1) SELECT * FROM `cte`",
+    ],
+)
+def test_read_only_query_accepts_r36_controls(sql):
+    assert server._read_only_query_error(sql) is None
+
+
+def test_split_statements_backtick_backslash_is_literal():
+    """R36: inside a backtick identifier a backslash does not escape the next
+    character, so the closing backtick ends it and the following `;` splits --
+    multi-statement smuggling through a backtick is not possible.
+    """
+    parts = server._split_sql_statements("SELECT `a\\` ; DROP TABLE t")
+    assert len(parts) == 2
+    assert parts[1] == "DROP TABLE t"
+    assert server._read_only_query_error("SELECT `a\\` ; DROP TABLE t") is not None
+
+
+# --- R36 (reopen 2): MySQL's `--` comment rule ------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM t WHERE b = 1 --1 FOR UPDATE",
+        "SELECT b FROM t WHERE b = 1 --1 INTO @v",
+        "WITH a AS (SELECT 1 --1) DELETE FROM t "
+        "WHERE id IN ((SELECT 1\n) UNION SELECT id FROM a)",
+    ],
+)
+def test_read_only_query_rejects_r36_review9_dash_bypasses(sql):
+    """R36 (review 9): `--<non-space>` is not a comment, so the text after it is
+    still scanned for writes/locks (TiDB runs `1 --1` as `1 - (-1)`)."""
+    assert server._read_only_query_error(sql) is not None
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1 --1", "SELECT 1 -- x"])
+def test_read_only_query_accepts_r36_review9_dash_controls(sql):
+    assert server._read_only_query_error(sql) is None
+
+
+def test_split_treats_dash_dash_non_space_as_not_a_comment():
+    """R36 (review 9): `--` starts a comment only before whitespace/control."""
+    assert server._split_sql_statements("SELECT 1 --1") == ["SELECT 1 --1"]
+    assert server._split_sql_statements("SELECT 1 -- x") == ["SELECT 1"]
+    assert server._split_sql_statements("SELECT 1; --2") == ["SELECT 1", "--2"]
+
+
+# --- R37: fail closed when a HTTP request has no subject --------------------
+
+
+def test_caller_sub_returns_none_on_stdio(monkeypatch):
+    """R37: without the HTTP guard a missing sub is passed through (stdio)."""
+    monkeypatch.setattr(server.mcp_auth, "current_subject", lambda: None)
+    monkeypatch.setattr(server, "_require_subject", False)
+    assert server._caller_sub() is None
+
+
+def test_caller_sub_fails_closed_without_subject(monkeypatch):
+    """R37: with the HTTP guard on, a missing sub raises before anything runs."""
+    monkeypatch.setattr(server.mcp_auth, "current_subject", lambda: None)
+    monkeypatch.setattr(server, "_require_subject", True)
+    with pytest.raises(server.ToolError, match="Authentication required"):
+        server._caller_sub()
+
+
+def test_http_without_subject_refuses_database_tools(monkeypatch):
+    """R37: a HTTP request with no subject cannot resolve any credential."""
+    ctx, meta = _ctx(ROWS_AB)
+    monkeypatch.setattr(server.mcp_auth, "current_subject", lambda: None)
+    monkeypatch.setattr(server.mcp_auth, "_enforcement_enabled", False)
+    monkeypatch.setattr(server, "_require_subject", True)
+    calls = (
+        lambda: server.list_db_info(ctx),
+        lambda: server.list_db_users(ctx, 1),
+        lambda: server.show_databases(ctx, 101),
+        lambda: server.switch_database(ctx, "appdb", 101),
+        lambda: server.show_tables(ctx, 101),
+        lambda: server.db_query(ctx, "SELECT 1", 101),
+        lambda: server.db_execute(ctx, "DELETE FROM t", 101),
+        lambda: server.db_create_user(ctx, "u", "p", 101),
+        lambda: server.db_remove_user(ctx, "u", 101),
+        lambda: asyncio.run(server.unlock_connection(ctx, user_id=101)),
+    )
+    for call in calls:
+        with pytest.raises(server.ToolError, match="Authentication required"):
+            call()
+    # Nothing ever reached the meta store -> no credential was resolved.
+    assert meta.seen_subs == []
+
+
+def test_configure_http_authentication_toggles_the_guard(monkeypatch):
+    """R37: main() turns the guard on for HTTP, off with --insecure-no-auth."""
+    monkeypatch.setattr(server, "_require_subject", False)
+    server.configure_http_authentication(require_subject=True)
+    assert server._require_subject is True
+    server.configure_http_authentication(require_subject=False)
+    assert server._require_subject is False
+
+
+def test_cli_refuses_streamable_http_without_auth(monkeypatch):
+    """R37: streamable-http refuses to start unauthenticated unless opted in."""
+    import click
+
+    import pytidb.ext.mcp as mcp_cli
+
+    monkeypatch.setattr(mcp_cli, "AUTH_ENABLED", False)
+    with pytest.raises(click.ClickException, match="requires authentication"):
+        mcp_cli.main.main(["--transport", "streamable-http"], standalone_mode=False)

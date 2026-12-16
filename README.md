@@ -41,7 +41,7 @@ https://mcp.tidbkit.com/mcp
 
 The client opens the Keycloak login in a browser; after you approve, the tools appear:
 
-`use_connection` · `list_db_info` · `list_db_users` · `show_databases` · `switch_database` · `show_tables` · `db_query` · `db_execute` · `db_create_user` · `db_remove_user`
+`list_db_info` · `list_db_users` · `show_databases` · `switch_database` · `show_tables` · `db_query` · `db_execute` · `db_create_user` · `db_remove_user`
 
 Then just ask, e.g. *“list my databases”* or *“run `SELECT count(*) FROM orders`”*.
 
