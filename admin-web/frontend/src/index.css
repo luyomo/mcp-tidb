@@ -505,6 +505,16 @@ button.ghost {
   color: var(--muted);
 }
 
+.badge.ok {
+  background: rgba(34, 197, 94, 0.15);
+  color: var(--ok);
+}
+
+.badge.error {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--danger);
+}
+
 /* ---------- Forms ---------- */
 
 .form-grid {
@@ -918,4 +928,118 @@ input[type="checkbox"] {
   margin-bottom: 0;
   flex: 1;
   min-width: 200px;
+}
+
+/* ---------- Private endpoints ---------- */
+
+.brand .sep {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--primary);
+  cursor: pointer;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.icon-only {
+  background: none;
+  border: none;
+  padding: 4px;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.icon-only:hover {
+  background: var(--bg-elev);
+  color: var(--text);
+}
+
+.endpoint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.endpoint-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--bg);
+}
+
+.endpoint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.endpoint-head .meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.endpoint-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.endpoint-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.endpoint-meta > div.full {
+  grid-column: 1 / -1;
+}
+
+.endpoint-meta dt {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.endpoint-meta dd {
+  margin: 0;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.dns-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dns-list li {
+  margin: 0;
 }

@@ -536,6 +536,7 @@ def create_connection(
         cluster_name=payload.cluster_name or "",
         region=service.region or "",
         is_public=payload.is_public,
+        private_endpoint_id=payload.private_endpoint_id,
         user_name=payload.user_name,
         password=payload.password,
         user_description=payload.user_description,
@@ -571,6 +572,7 @@ def update_connection(
         cluster_name=payload.cluster_name or "",
         region=service.region or "",
         is_public=payload.is_public,
+        private_endpoint_id=payload.private_endpoint_id,
     )
 
 

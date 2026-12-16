@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Connection, ConnectionTestResult } from '../types'
+import type { Connection, ConnectionTestResult, PrivateEndpoint } from '../types'
 import { AlertTriangle, Database, Eye, EyeOff, Key, Save, Trash } from './icons'
 import { SecretInput } from './SecretInput'
 
@@ -11,6 +11,7 @@ export interface ConnectionFormState {
   port: string
   description: string
   is_public: boolean
+  private_endpoint_id: number | null
   user_name: string
   password: string
   user_description: string
@@ -26,6 +27,7 @@ export const emptyForm: ConnectionFormState = {
   port: '4000',
   description: '',
   is_public: false,
+  private_endpoint_id: null,
   user_name: '',
   password: '',
   user_description: '',
@@ -42,6 +44,7 @@ export function connectionToForm(connection: Connection): ConnectionFormState {
     port: String(connection.port),
     description: connection.description ?? '',
     is_public: connection.is_public,
+    private_endpoint_id: connection.private_endpoint_id ?? null,
     user_name: '',
     password: '',
     user_description: '',
@@ -60,6 +63,8 @@ interface Props {
   onDelete?: () => void
   busy: boolean
   testResult: ConnectionTestResult | null
+  /** Ready private endpoints available for the Network select. */
+  privateEndpoints: PrivateEndpoint[]
 }
 
 function PasswordField({
@@ -111,6 +116,7 @@ export function ConnectionForm({
   onDelete,
   busy,
   testResult,
+  privateEndpoints,
 }: Props) {
   const set = <K extends keyof ConnectionFormState>(
     key: K,
@@ -121,6 +127,26 @@ export function ConnectionForm({
     mode === 'create' &&
     value.passphrase.length > 0 &&
     value.passphrase !== value.passphraseConfirm
+
+  const usingPrivateEndpoint = value.private_endpoint_id !== null
+  const selectedEndpoint = privateEndpoints.find(
+    (pe) => pe.id === value.private_endpoint_id,
+  )
+
+  const handleNetworkChange = (peId: number | null) => {
+    if (peId === null) {
+      onChange({ ...value, private_endpoint_id: null, is_public: true })
+      return
+    }
+    const pe = privateEndpoints.find((p) => p.id === peId)
+    const host = pe?.private_dns_names?.[0] ?? ''
+    onChange({
+      ...value,
+      private_endpoint_id: peId,
+      is_public: false,
+      endpoint: value.endpoint || host,
+    })
+  }
 
   return (
     <form
@@ -196,15 +222,49 @@ export function ConnectionForm({
           />
         </label>
 
-        <label className="field" title="A public endpoint is reachable from any region; private endpoints are bound to this site's region.">
-          <span>Public endpoint</span>
-          <input
-            type="checkbox"
-            checked={value.is_public}
-            onChange={(e) => set('is_public', e.target.checked)}
-            style={{ alignSelf: 'flex-start' }}
-          />
-        </label>
+        {privateEndpoints.length > 0 ? (
+          <label
+            className="field"
+            title="Reach the cluster over AWS PrivateLink or the public internet."
+          >
+            <span>Network</span>
+            <select
+              value={value.private_endpoint_id ?? ''}
+              onChange={(e) =>
+                handleNetworkChange(
+                  e.target.value === '' ? null : Number(e.target.value),
+                )
+              }
+            >
+              <option value="">Public (internet)</option>
+              {privateEndpoints.map((pe) => (
+                <option key={pe.id} value={pe.id}>
+                  {pe.display_name}
+                  {pe.kind === 'shared_starter' ? ' (shared starter)' : ''}
+                </option>
+              ))}
+            </select>
+            {usingPrivateEndpoint && selectedEndpoint && (
+              <span className="hint">
+                Host must match one of:{' '}
+                {selectedEndpoint.private_dns_names.join(', ')}
+              </span>
+            )}
+          </label>
+        ) : (
+          <label
+            className="field"
+            title="A public endpoint is reachable from any region; private endpoints are bound to this site's region."
+          >
+            <span>Public endpoint</span>
+            <input
+              type="checkbox"
+              checked={value.is_public}
+              onChange={(e) => set('is_public', e.target.checked)}
+              style={{ alignSelf: 'flex-start' }}
+            />
+          </label>
+        )}
 
         <label className="field full">
           <span>

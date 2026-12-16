@@ -103,3 +103,35 @@ services = {
     }
   }
 }
+
+# --- Private endpoints (optional) ------------------------------------------
+#
+# Deploys an isolated endpoint worker that creates/deletes AWS PrivateLink
+# endpoints to TiDB Cloud clusters on behalf of the admin backend. The worker
+# gets the only EC2 write permission in the deployment; the admin backend and
+# MCP server get none. It exposes no network port and pulls work from the meta
+# DB request table. All four of private_endpoints_enabled,
+# endpoint_worker_image, tidb_cloud_service_owner_ids and
+# meta_db_endpoint_service_name must be set together.
+
+# private_endpoints_enabled = true
+# endpoint_worker_image     = "emaxchou/tidb-mcp-endpoint-worker:v0.0.1"
+# AWS account IDs that own the TiDB Cloud VPC endpoint services in
+# ap-northeast-1 (from the console's "VPC endpoint service name" owner). The
+# worker rejects endpoints owned by anyone else.
+# tidb_cloud_service_owner_ids = ["012345678901"]
+#
+# endpoint_worker_extra_environment = {
+#   ENDPOINT_ACCEPTANCE_TIMEOUT_DAYS = "7"
+#   ENDPOINT_POLL_SECONDS            = "10"
+# }
+#
+# The worker connects to the same regional meta DB, but as the
+# least-privilege "<PREFIX>.mcp_endpoint_worker" user (TIDB_HOST is set by the
+# module; TIDB_USERNAME comes from endpoint_worker_db_username below). Only that
+# user's password goes here: do NOT reuse the MCP server's <prefix>.mcp_meta
+# credentials.
+# endpoint_worker_db_username = "<PREFIX>.mcp_endpoint_worker"
+# endpoint_worker_secrets = {
+#   TIDB_PASSWORD = "arn:aws:secretsmanager:ap-northeast-1:729581434105:secret:tidb-mcp/apne1/endpoint-worker-REPLACE:TIDB_PASSWORD::"
+# }

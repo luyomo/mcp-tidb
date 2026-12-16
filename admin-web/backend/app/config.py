@@ -72,6 +72,11 @@ class Settings:
     chat_model: str | None = None
     chat_api_key: str | None = None
     chat_base_url: str = "https://api.openai.com/v1"
+    #: Whether the private-endpoint (AWS PrivateLink) feature is enabled in
+    #: this region. When false the API returns 404 and the UI hides the panel.
+    private_endpoints_enabled: bool = False
+    #: Fallback plan code used when a user has no row in ``account_plans``.
+    default_plan: str = "free"
 
     @property
     def chat_enabled(self) -> bool:
@@ -102,4 +107,8 @@ def load_settings() -> Settings:
         chat_model=os.getenv("MCP_ADMIN_CHAT_MODEL") or None,
         chat_api_key=os.getenv("MCP_ADMIN_CHAT_API_KEY") or None,
         chat_base_url=os.getenv("MCP_ADMIN_CHAT_BASE_URL", "https://api.openai.com/v1"),
+        private_endpoints_enabled=bool_env(
+            os.getenv("MCP_ADMIN_PRIVATE_ENDPOINTS_ENABLED"), False
+        ),
+        default_plan=os.getenv("MCP_ADMIN_DEFAULT_PLAN", "free"),
     )

@@ -74,6 +74,11 @@ testpaths = [
     "tests",
 ]
 
+[tool.ruff]
+# docs/review holds throwaway review scaffolding (probe scripts) that is not
+# part of the shipped library, so it is not part of the product lint/format gate.
+extend-exclude = ["docs/review"]
+
 # Build
 [tool.setuptools]
 packages = ["pytidb"]

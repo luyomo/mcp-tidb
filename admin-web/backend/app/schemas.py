@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ConnectionBase(BaseModel):
@@ -26,6 +26,12 @@ class ConnectionBase(BaseModel):
         "(a public endpoint); False when it is private and only reachable from "
         "``region``",
     )
+    private_endpoint_id: int | None = Field(
+        None,
+        description="private_endpoints.id to reach the cluster over PrivateLink. "
+        "When set the endpoint host must match one of the endpoint's private DNS "
+        "names and ``is_public`` is forced to false.",
+    )
 
 
 class ConnectionCreate(ConnectionBase):
@@ -46,6 +52,7 @@ class ConnectionUpdate(ConnectionBase):
 class ConnectionOut(ConnectionBase):
     id: int
     sub: str
+    private_endpoint_id: int | None = None
 
 
 class ConnectionUserCreate(BaseModel):
@@ -289,3 +296,56 @@ class AgUiRunInput(BaseModel):
     state: Any = None
     forwardedProps: Any = None
     resume: list[dict[str, Any]] | None = None
+
+
+# -- Private endpoints (AWS PrivateLink) --------------------------------------
+
+
+class PrivateEndpointOut(BaseModel):
+    id: int
+    display_name: str
+    cluster_type: str
+    service_name: str
+    state: str
+    vpce_id: str | None = None
+    private_dns_names: list[str] = Field(default_factory=list)
+    az_count: int | None = None
+    error_message: str | None = None
+    kind: str
+    used_by: int = 0
+    requested_at: str | None = None
+    ready_at: str | None = None
+
+
+class PrivateEndpointCreate(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=255)
+    cluster_type: str = Field(
+        ...,
+        description="Cluster tier: essential | dedicated | premium (starter uses the shared endpoint)",
+    )
+    service_name: str = Field(
+        ...,
+        pattern=r"^com\.amazonaws\.vpce\.[a-z0-9-]+\.vpce-svc-[0-9a-f]{17}$",
+        description="TiDB Cloud endpoint service name, e.g. com.amazonaws.vpce.<region>.vpce-svc-...",
+    )
+
+    @field_validator("cluster_type")
+    @classmethod
+    def _check_cluster_type(cls, value: str) -> str:
+        # "starter" is accepted here so ``create_private_endpoint`` can return
+        # its specific 403 ("use the shared endpoint"); anything else is a 400.
+        allowed = {"essential", "dedicated", "premium", "starter"}
+        if value not in allowed:
+            raise ValueError(f"cluster_type must be one of {sorted(allowed)}")
+        return value
+
+
+class PrivateEndpointOptions(BaseModel):
+    """What the UI needs to render the create form and plan usage."""
+
+    region: str
+    plan: str
+    limit: int
+    used: int
+    allowed_cluster_types: list[str]
+    shared_starter: dict[str, Any] | None = None

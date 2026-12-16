@@ -15,7 +15,7 @@ import { UnlockPanel } from '../components/UnlockPanel'
 import { PassphrasePanel } from '../components/PassphrasePanel'
 import { SecretInput } from '../components/SecretInput'
 import { deriveKUser } from '../crypto/kdf'
-import type { Connection, ConnectionTestResult } from '../types'
+import type { Connection, ConnectionTestResult, PrivateEndpoint } from '../types'
 import {
   AlertTriangle,
   Copy,
@@ -47,13 +47,19 @@ interface SavedTestState {
   at: Date
 }
 
-export function ConnectionsPage() {
+interface ConnectionsPageProps {
+  onNavigateToPrivateEndpoints?: () => void
+}
+
+export function ConnectionsPage({ onNavigateToPrivateEndpoints }: ConnectionsPageProps = {}) {
   const { user, signinRedirect, signoutRedirect } = useAuth()
   const token = user?.access_token ?? ''
   const mfaVerified = useMfaVerified()
 
   const [connections, setConnections] = useState<Connection[]>([])
   const [siteRegion, setSiteRegion] = useState('')
+  const [privateEndpointsEnabled, setPrivateEndpointsEnabled] = useState(false)
+  const [privateEndpoints, setPrivateEndpoints] = useState<PrivateEndpoint[]>([])
   const [mode, setMode] = useState<Mode>('idle')
   const [selected, setSelected] = useState<Connection | null>(null)
   const [form, setForm] = useState<ConnectionFormState>(emptyForm)
@@ -114,8 +120,10 @@ export function ConnectionsPage() {
     let cancelled = false
     api
       .getConfig(token)
-      .then(({ region }) => {
-        if (!cancelled) setSiteRegion(region)
+      .then(({ region, private_endpoints_enabled }) => {
+        if (cancelled) return
+        setSiteRegion(region)
+        setPrivateEndpointsEnabled(private_endpoints_enabled)
       })
       .catch(() => {
         /* Region display is informational; the API remains usable. */
@@ -124,6 +132,21 @@ export function ConnectionsPage() {
       cancelled = true
     }
   }, [token])
+
+  const loadPrivateEndpoints = useCallback(async () => {
+    if (!token || !privateEndpointsEnabled) return
+    try {
+      setPrivateEndpoints(await api.listPrivateEndpoints(token))
+    } catch (err) {
+      handleError(err)
+    }
+  }, [token, privateEndpointsEnabled, handleError])
+
+  useEffect(() => {
+    void loadPrivateEndpoints()
+  }, [loadPrivateEndpoints])
+
+  const readyEndpoints = privateEndpoints.filter((pe) => pe.state === 'ready')
 
   const startCreate = () => {
     setMode('create')
@@ -230,6 +253,7 @@ export function ConnectionsPage() {
           port,
           description: form.description,
           is_public: form.is_public,
+          private_endpoint_id: form.private_endpoint_id,
           user_name: form.user_name,
           password: form.password,
           user_description: form.user_description,
@@ -248,6 +272,7 @@ export function ConnectionsPage() {
           port,
           description: form.description,
           is_public: form.is_public,
+          private_endpoint_id: form.private_endpoint_id,
         })
         await load()
         setSelected(updated)
@@ -435,6 +460,11 @@ export function ConnectionsPage() {
                 <span className="badge count">{connections.length}</span>
               </div>
               <div className="actions">
+                {privateEndpointsEnabled && onNavigateToPrivateEndpoints && (
+                  <button onClick={onNavigateToPrivateEndpoints}>
+                    <ShieldCheck width={14} height={14} /> Private endpoints
+                  </button>
+                )}
                 <button onClick={() => void load()} disabled={loading}>
                   <Refresh width={14} height={14} /> Refresh
                 </button>
@@ -604,6 +634,7 @@ export function ConnectionsPage() {
                 onDelete={selected ? () => void remove(selected) : undefined}
                 busy={busy}
                 testResult={testResult}
+                privateEndpoints={readyEndpoints}
               />
               {mode === 'edit' && selected && (
                 <UserPanel

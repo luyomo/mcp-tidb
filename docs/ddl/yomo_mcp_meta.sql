@@ -168,3 +168,104 @@ CREATE TABLE IF NOT EXISTS user_keys (
 -- Create this row once after applying the schema. MCP and admin startup fail
 -- closed when the row is missing or does not match their configured region.
 -- ------------------------------------------------------------
+
+-- ------------------------------------------------------------
+-- Private endpoints (AWS PrivateLink to TiDB Cloud)
+--
+-- The admin backend inserts a `requested` row; the isolated endpoint worker
+-- polls the table, claims the row with a lease, drives CreateVpcEndpoint /
+-- ModifyVpcEndpoint / DeleteVpcEndpoints, and records state + events here.
+-- The worker never trusts the backend's validation (P4): it re-checks the
+-- service owner allowlist, AZ overlap, plan limits and region.
+--
+-- `shared_starter` rows (sub = __system__) are seeded by Terraform for the
+-- regional meta-DB endpoint and are read-only / never deleted by the worker.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS private_endpoints (
+    id                BIGINT       NOT NULL AUTO_INCREMENT,
+    request_uuid      CHAR(36)     NOT NULL                COMMENT 'Idempotency token for CreateVpcEndpoint',
+    sub               VARCHAR(255) NOT NULL                COMMENT 'Owner sub, or __system__ for shared_starter',
+    region            VARCHAR(64)  NOT NULL,
+    kind              VARCHAR(32)  NOT NULL                COMMENT 'shared_starter | dedicated',
+    cluster_type      VARCHAR(32)  NOT NULL                COMMENT 'starter | essential | dedicated | premium',
+    display_name      VARCHAR(255) NOT NULL,
+    service_name      VARCHAR(255) NOT NULL,
+    state             VARCHAR(32)  NOT NULL DEFAULT 'requested',
+    vpce_id           VARCHAR(64)      NULL,
+    private_dns_names JSON             NULL                COMMENT 'From DescribeVpcEndpointServices once ready',
+    az_count          INT              NULL                COMMENT 'For cost reporting',
+    error_message     VARCHAR(1024)    NULL                COMMENT 'Safe to show to the user',
+    lease_owner       VARCHAR(128)     NULL,
+    lease_until       TIMESTAMP        NULL,
+    requested_at      TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ready_at          TIMESTAMP        NULL,
+    deleted_at        TIMESTAMP        NULL,
+    updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_pe_request (request_uuid),
+    KEY idx_pe_sub (sub),
+    KEY idx_pe_state (state, lease_until)
+) COMMENT 'TiDB Cloud private endpoints in this region (requests + state)';
+
+CREATE TABLE IF NOT EXISTS private_endpoint_events (
+    id          BIGINT       NOT NULL AUTO_INCREMENT,
+    endpoint_id BIGINT       NOT NULL,
+    at          TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor       VARCHAR(255) NOT NULL COMMENT 'sub of the user, or worker:<task id>',
+    action      VARCHAR(64)  NOT NULL COMMENT 'requested | state:<from>-><to> | delete_requested | reconcile',
+    detail      VARCHAR(1024)    NULL,
+    PRIMARY KEY (id),
+    KEY idx_pe_events_endpoint (endpoint_id)
+) COMMENT 'Audit trail for private endpoints';
+
+CREATE TABLE IF NOT EXISTS plans (
+    code                    VARCHAR(32) NOT NULL,
+    max_private_endpoints   INT         NOT NULL DEFAULT 0 COMMENT 'Dedicated endpoints per user per region',
+    PRIMARY KEY (code)
+) COMMENT 'Plan entitlements';
+
+CREATE TABLE IF NOT EXISTS account_plans (
+    sub        VARCHAR(255) NOT NULL,
+    plan_code  VARCHAR(32)  NOT NULL,
+    updated_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (sub)
+) COMMENT 'Which plan a user is on; users without a row get DEFAULT_PLAN';
+
+-- Seed per region (operator, once):
+--   INSERT INTO plans (code, max_private_endpoints) VALUES ('free', 0), ('pro', 3);
+-- And one shared_starter row for the existing meta DB endpoint:
+--   INSERT INTO private_endpoints
+--     (request_uuid, sub, region, kind, cluster_type, display_name, service_name,
+--      state, vpce_id, private_dns_names)
+--   VALUES
+--     (UUID(), '__system__', 'us-east-1', 'shared_starter', 'starter',
+--      'Shared (TiDB Cloud Starter, this region)',
+--      'com.amazonaws.vpce.us-east-1.vpce-svc-...', 'ready', 'vpce-...',
+--      JSON_ARRAY('gateway01-privatelink.us-east-1.prod.aws.tidbcloud.com'));
+
+-- Link a connection profile to the private endpoint it is reached through.
+ALTER TABLE connections ADD COLUMN IF NOT EXISTS private_endpoint_id BIGINT NULL
+    COMMENT 'private_endpoints.id when reached over PrivateLink; NULL = public';
+
+-- ------------------------------------------------------------
+-- Separate DB users (MUST). Document the GRANTs here; do not run them.
+--
+-- TiDB Cloud user names carry the cluster prefix (e.g. "12abcd.mcp_admin");
+-- use the *prefixed* name of each user below, not the bare suffix.
+--
+-- Admin backend (existing user "<PREFIX>.mcp_admin"):
+--   GRANT SELECT, INSERT, UPDATE ON yomo_mcp_meta.private_endpoints TO '<PREFIX>.mcp_admin'@'%';
+--   GRANT INSERT ON yomo_mcp_meta.private_endpoint_events TO '<PREFIX>.mcp_admin'@'%';
+--   GRANT SELECT ON yomo_mcp_meta.plans TO '<PREFIX>.mcp_admin'@'%';
+--   GRANT SELECT ON yomo_mcp_meta.account_plans TO '<PREFIX>.mcp_admin'@'%';
+--   GRANT UPDATE (private_endpoint_id) ON yomo_mcp_meta.connections TO '<PREFIX>.mcp_admin'@'%';
+--
+-- Endpoint worker (new user "<PREFIX>.mcp_endpoint_worker"):
+--   GRANT SELECT, UPDATE ON yomo_mcp_meta.private_endpoints TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--   GRANT INSERT ON yomo_mcp_meta.private_endpoint_events TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--   GRANT SELECT ON yomo_mcp_meta.plans TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--   GRANT SELECT ON yomo_mcp_meta.account_plans TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--   GRANT SELECT (id, private_endpoint_id) ON yomo_mcp_meta.connections TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--
+-- The worker gets NO access to connection_users, api_keys, or user_keys.
+-- ------------------------------------------------------------

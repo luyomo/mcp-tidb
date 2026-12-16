@@ -15,9 +15,11 @@ stored credentials, so tools can open a connection on the user's behalf.
 from __future__ import annotations
 
 import logging
+import json
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 
@@ -239,20 +241,36 @@ def get_unlock_store() -> UnlockStore:
     return _UNLOCK_STORE
 
 
-def connect_meta_client() -> TiDBClient:
-    """Open a client on the meta database using the standard ``TIDB_*`` env vars.
+def connect_meta_client(
+    *,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    database: Optional[str] = None,
+) -> TiDBClient:
+    """Open a client on the meta database.
 
-    Shared by the MCP server and the admin CLI so both always target the same
-    meta database (``YOMO_MCP_META_DATABASE``, default ``yomo_mcp_meta``).
+    Shared by the MCP server, the admin CLI/backend and the endpoint worker so
+    they all target the same meta database (``YOMO_MCP_META_DATABASE``, default
+    ``yomo_mcp_meta``).  Every argument falls back to the standard ``TIDB_*``
+    env var, so callers with their own config (the endpoint worker) can pass the
+    least-privilege user explicitly instead of inheriting the ``root`` default.
     """
-    meta_database = os.getenv("YOMO_MCP_META_DATABASE", DEFAULT_META_DATABASE)
+    meta_database = (
+        database
+        if database is not None
+        else os.getenv("YOMO_MCP_META_DATABASE", DEFAULT_META_DATABASE)
+    )
     database_url = os.getenv("TIDB_DATABASE_URL") or None
     client = TiDBClient.connect(
         url=database_url,
-        host=os.getenv("TIDB_HOST", "127.0.0.1"),
-        port=int(os.getenv("TIDB_PORT", "4000")),
-        username=os.getenv("TIDB_USERNAME", "root"),
-        password=os.getenv("TIDB_PASSWORD", ""),
+        host=host if host is not None else os.getenv("TIDB_HOST", "127.0.0.1"),
+        port=port if port is not None else int(os.getenv("TIDB_PORT", "4000")),
+        username=(
+            username if username is not None else os.getenv("TIDB_USERNAME", "root")
+        ),
+        password=(password if password is not None else os.getenv("TIDB_PASSWORD", "")),
         database=meta_database,
     )
     if database_url:
@@ -307,13 +325,13 @@ class MetaStore:
             params["sub"] = sub
             return self._client.query(
                 "SELECT id, sub, cluster_name, db_name, db_type, description, "
-                "endpoint, port, region, is_public "
+                "endpoint, port, region, is_public, private_endpoint_id "
                 f"FROM connections WHERE sub = :sub{region_clause} ORDER BY id",
                 params,
             ).to_list()
         return self._client.query(
             "SELECT id, sub, cluster_name, db_name, db_type, description, "
-            "endpoint, port, region, is_public "
+            "endpoint, port, region, is_public, private_endpoint_id "
             f"FROM connections WHERE 1 = 1{region_clause} ORDER BY id",
             params,
         ).to_list()
@@ -336,7 +354,7 @@ class MetaStore:
             params["region"] = self._region
         rows = self._client.query(
             "SELECT id, sub, cluster_name, db_name, db_type, description, "
-            "endpoint, port, region, is_public "
+            "endpoint, port, region, is_public, private_endpoint_id "
             f"FROM connections WHERE id = :id{clauses}",
             params,
         ).to_list()
@@ -542,15 +560,16 @@ class MetaStore:
         cluster_name: str = "",
         region: str = "",
         is_public: bool = False,
+        private_endpoint_id: Optional[int] = None,
     ) -> int:
         """Insert a connection profile and return its new id."""
         with self._client.session():
             self._client.execute(
                 "INSERT INTO connections "
                 "(sub, cluster_name, db_name, db_type, description, endpoint, port, "
-                "region, is_public) "
+                "region, is_public, private_endpoint_id) "
                 "VALUES (:sub, :cluster_name, :db_name, :db_type, :description, "
-                ":endpoint, :port, :region, :is_public)",
+                ":endpoint, :port, :region, :is_public, :private_endpoint_id)",
                 {
                     "sub": sub,
                     "cluster_name": cluster_name or None,
@@ -561,6 +580,7 @@ class MetaStore:
                     "port": port,
                     "region": region,
                     "is_public": 1 if is_public else 0,
+                    "private_endpoint_id": private_endpoint_id,
                 },
                 raise_error=True,
             )
@@ -808,6 +828,7 @@ class MetaStore:
         cluster_name: str = "",
         region: str = "",
         is_public: bool = False,
+        private_endpoint_id: Optional[int] = None,
     ) -> None:
         """Update an existing connection profile in place."""
         with self._client.session():
@@ -815,7 +836,8 @@ class MetaStore:
                 "UPDATE connections SET cluster_name = :cluster_name, "
                 "db_name = :db_name, db_type = :db_type, "
                 "endpoint = :endpoint, port = :port, description = :description, "
-                "region = :region, is_public = :is_public "
+                "region = :region, is_public = :is_public, "
+                "private_endpoint_id = :private_endpoint_id "
                 "WHERE id = :id",
                 {
                     "id": db_id,
@@ -827,6 +849,7 @@ class MetaStore:
                     "description": description,
                     "region": region,
                     "is_public": 1 if is_public else 0,
+                    "private_endpoint_id": private_endpoint_id,
                 },
                 raise_error=True,
             )
@@ -1337,3 +1360,481 @@ class MetaStore:
                 )
             count += 1
         return count
+
+    # Private endpoints (AWS PrivateLink) ------------------------------------
+    #
+    # The admin backend creates `requested` / `delete_requested` rows; the
+    # isolated endpoint worker drives the AWS lifecycle.  Both sides read and
+    # write these tables, but the worker never trusts the backend's validation
+    # (it re-checks service owner, AZ overlap, plan limits and region itself).
+
+    def _parse_private_dns_names(self, value: object) -> list[str]:
+        """Normalize the JSON ``private_dns_names`` column to a list of strings."""
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [str(v) for v in value]
+        if isinstance(value, str):
+            if not value:
+                return []
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, list):
+                    return [str(v) for v in parsed]
+                return []
+            except (ValueError, TypeError):
+                return []
+        return []
+
+    def insert_private_endpoint(
+        self,
+        *,
+        sub: str,
+        region: str,
+        kind: str,
+        cluster_type: str,
+        display_name: str,
+        service_name: str,
+    ) -> int:
+        """Insert a ``requested`` private endpoint row and return its id."""
+        request_uuid = str(uuid.uuid4())
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO private_endpoints "
+                "(request_uuid, sub, region, kind, cluster_type, display_name, "
+                "service_name, state) "
+                "VALUES (:request_uuid, :sub, :region, :kind, :cluster_type, "
+                ":display_name, :service_name, 'requested')",
+                {
+                    "request_uuid": request_uuid,
+                    "sub": sub,
+                    "region": region,
+                    "kind": kind,
+                    "cluster_type": cluster_type,
+                    "display_name": display_name,
+                    "service_name": service_name,
+                },
+                raise_error=True,
+            )
+            return int(self._client.query("SELECT LAST_INSERT_ID()").scalar())
+
+    def list_private_endpoints(self, sub: str) -> list[dict]:
+        """List the caller's endpoints plus the region's ``shared_starter``.
+
+        Excludes rows in a terminal ``deleted`` state.
+        """
+        rows = self._client.query(
+            "SELECT pe.*, "
+            "  (SELECT COUNT(*) FROM connections c WHERE c.private_endpoint_id = pe.id) "
+            "  AS used_by "
+            "FROM private_endpoints pe "
+            "WHERE (pe.sub = :sub OR pe.kind = 'shared_starter') "
+            "  AND pe.region = :region "
+            "  AND pe.state <> 'deleted' "
+            "ORDER BY (pe.kind = 'shared_starter') DESC, pe.id",
+            {"sub": sub, "region": self._region or ""},
+        ).to_list()
+        for row in rows:
+            row["private_dns_names"] = self._parse_private_dns_names(
+                row.get("private_dns_names")
+            )
+        return rows
+
+    def get_private_endpoint(
+        self, endpoint_id: int, *, sub: Optional[str] = None
+    ) -> Optional[dict]:
+        """Return one endpoint (owned or shared_starter), or ``None``."""
+        clauses = " AND (sub = :sub OR kind = 'shared_starter')" if sub else ""
+        params: dict[str, object] = {"id": endpoint_id}
+        if sub:
+            params["sub"] = sub
+        if self._region:
+            clauses += " AND region = :region"
+            params["region"] = self._region
+        # A deleted row is gone: treat it exactly like a missing one so the
+        # backend can never resurrect it by setting delete_requested again.
+        clauses += " AND pe.state <> 'deleted'"
+        rows = self._client.query(
+            "SELECT pe.*, "
+            "  (SELECT COUNT(*) FROM connections c WHERE c.private_endpoint_id = pe.id) "
+            "  AS used_by "
+            f"FROM private_endpoints pe WHERE pe.id = :id{clauses}",
+            params,
+        ).to_list()
+        if not rows:
+            return None
+        row = rows[0]
+        row["private_dns_names"] = self._parse_private_dns_names(
+            row.get("private_dns_names")
+        )
+        return row
+
+    def count_dedicated_endpoints(self, sub: str) -> int:
+        """Count ``sub``'s live ``dedicated`` endpoints in this region.
+
+        Only live states count against the plan: a ``failed`` / ``rejected`` /
+        ``expired`` row no longer uses an endpoint, so it must not hold a quota
+        slot.  ``delete_requested`` / ``deleting`` still do (the AWS endpoint
+        exists until the worker removes it).
+        """
+        return int(
+            self._client.query(
+                "SELECT COUNT(*) FROM private_endpoints "
+                "WHERE sub = :sub AND region = :region AND kind = 'dedicated' "
+                "  AND state IN ('requested','validating','creating',"
+                "'pending_acceptance','enabling_dns','ready',"
+                "'delete_requested','deleting')",
+                {"sub": sub, "region": self._region or ""},
+            ).scalar()
+        )
+
+    def count_pending_private_endpoints(self, sub: str) -> int:
+        """Count ``sub``'s endpoints that are not yet terminal (for rate-limit)."""
+        return int(
+            self._client.query(
+                "SELECT COUNT(*) FROM private_endpoints "
+                "WHERE sub = :sub AND region = :region AND kind = 'dedicated' "
+                "  AND state IN ('requested','validating','creating',"
+                "'pending_acceptance','enabling_dns')",
+                {"sub": sub, "region": self._region or ""},
+            ).scalar()
+        )
+
+    def count_connections_using_endpoint(self, endpoint_id: int) -> int:
+        """How many connection profiles reference this endpoint."""
+        return int(
+            self._client.query(
+                "SELECT COUNT(*) FROM connections WHERE private_endpoint_id = :id",
+                {"id": endpoint_id},
+            ).scalar()
+        )
+
+    def set_private_endpoint_state(
+        self,
+        endpoint_id: int,
+        state: str,
+        *,
+        expected: Optional[str] = None,
+        lease_owner: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> bool:
+        """Set only the state (and optionally a user-facing error).
+
+        The worker passes ``expected`` (and ``lease_owner``) so the write is a
+        compare-and-set: a user DELETE that lands mid-step is never overwritten,
+        because the UPDATE stops matching once the row has moved on.  The caller
+        checks the returned row count (PE5).  The admin backend also passes
+        ``expected`` for its ``delete_requested`` write so a row the worker
+        advanced in the meantime is not clobbered (PE21).
+        """
+        clauses = ["id = :id"]
+        params: dict[str, object] = {
+            "id": endpoint_id,
+            "state": state,
+            "error_message": error_message,
+        }
+        if expected is not None:
+            clauses.append("state = :expected")
+            params["expected"] = expected
+        if lease_owner is not None:
+            clauses.append("lease_owner = :lease_owner")
+            params["lease_owner"] = lease_owner
+        with self._client.session():
+            result = self._client.execute(
+                "UPDATE private_endpoints SET state = :state, "
+                "error_message = :error_message WHERE " + " AND ".join(clauses),
+                params,
+                raise_error=True,
+            )
+        return result.rowcount == 1
+
+    def get_plan(self, sub: str, default_plan: str = "free") -> dict:
+        """Look up the user's plan (falls back to ``default_plan``)."""
+        rows = self._client.query(
+            "SELECT p.code, p.max_private_endpoints "
+            "FROM plans p LEFT JOIN account_plans ap ON ap.plan_code = p.code "
+            "WHERE ap.sub = :sub",
+            {"sub": sub},
+        ).to_list()
+        if rows:
+            return {
+                "code": rows[0]["code"],
+                "max_private_endpoints": int(rows[0]["max_private_endpoints"]),
+            }
+        fallback = self._client.query(
+            "SELECT code, max_private_endpoints FROM plans WHERE code = :code",
+            {"code": default_plan},
+        ).to_list()
+        if fallback:
+            return {
+                "code": fallback[0]["code"],
+                "max_private_endpoints": int(fallback[0]["max_private_endpoints"]),
+            }
+        return {"code": default_plan, "max_private_endpoints": 0}
+
+    def insert_private_endpoint_event(
+        self,
+        *,
+        endpoint_id: int,
+        actor: str,
+        action: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        """Append an audit event for a private endpoint."""
+        with self._client.session():
+            self._client.execute(
+                "INSERT INTO private_endpoint_events (endpoint_id, actor, action, detail) "
+                "VALUES (:endpoint_id, :actor, :action, :detail)",
+                {
+                    "endpoint_id": endpoint_id,
+                    "actor": actor,
+                    "action": action,
+                    "detail": detail,
+                },
+                raise_error=True,
+            )
+
+    # Worker-only helpers (lease claim + full AWS state write) ----------------
+    #
+    # These are used by the endpoint worker. The admin backend must not call
+    # the claim / AWS-state methods; it only creates requested rows and marks
+    # them delete_requested.
+
+    def claim_private_endpoint_lease(
+        self, endpoint_id: int, state: str, lease_owner: str, ttl_seconds: int = 60
+    ) -> bool:
+        """Optimistically claim a lease on a row in ``state``.
+
+        Returns ``True`` only if this call actually updated the row (i.e. the
+        lease was free or expired and the state still matched). Two workers
+        racing for the same row: exactly one wins.
+        """
+        with self._client.session():
+            result = self._client.execute(
+                "UPDATE private_endpoints "
+                "SET lease_owner = :owner, lease_until = NOW() + INTERVAL :ttl SECOND "
+                "WHERE id = :id AND state = :state "
+                "  AND (lease_until IS NULL OR lease_until < NOW())",
+                {
+                    "id": endpoint_id,
+                    "state": state,
+                    "owner": lease_owner,
+                    "ttl": ttl_seconds,
+                },
+                raise_error=True,
+            )
+        return result.rowcount == 1
+
+    def release_private_endpoint_lease(
+        self, endpoint_id: int, lease_owner: str
+    ) -> bool:
+        """Release our lease at the end of a worker step (PE12).
+
+        Compare-and-set on ``lease_owner`` so the release can never clear a
+        lease another worker has since claimed.  Releasing each step lets the
+        next transition run on the next poll instead of waiting out the TTL.
+        """
+        with self._client.session():
+            result = self._client.execute(
+                "UPDATE private_endpoints "
+                "SET lease_owner = NULL, lease_until = NULL "
+                "WHERE id = :id AND lease_owner = :owner",
+                {"id": endpoint_id, "owner": lease_owner},
+                raise_error=True,
+            )
+        return result.rowcount == 1
+
+    def find_private_endpoint_for_service(self, service_name: str) -> Optional[dict]:
+        """First non-deleted row (this region) with a vpce_id for a service.
+
+        The worker reuses such a row's endpoint instead of creating a
+        duplicate, which would clash on private DNS.
+        """
+        rows = self._client.query(
+            "SELECT * FROM private_endpoints "
+            "WHERE region = :region AND service_name = :service_name "
+            "  AND state = 'ready' AND vpce_id IS NOT NULL "
+            "ORDER BY id",
+            {"region": self._region or "", "service_name": service_name},
+        ).to_list()
+        if not rows:
+            return None
+        row = rows[0]
+        row["private_dns_names"] = self._parse_private_dns_names(
+            row.get("private_dns_names")
+        )
+        return row
+
+    def find_competing_endpoint_for_service(
+        self, service_name: str, exclude_id: int
+    ) -> Optional[dict]:
+        """An *older* row (this region) for the same service still in flight.
+
+        A new request must wait for it to settle instead of creating a second
+        endpoint for the same service, which would clash on private DNS (PE3).
+        Only rows that are neither ``deleted`` nor terminal count.
+
+        Only a lower ``id`` competes (PE16): when two requests for the same
+        service arrive together, the oldest proceeds and the newer waits, then
+        reuses the endpoint once it is ``ready``.  If every in-flight row
+        competed, each would wait for the other and neither would be created.
+        """
+        rows = self._client.query(
+            "SELECT * FROM private_endpoints "
+            "WHERE region = :region AND service_name = :service_name "
+            "  AND id < :exclude_id "
+            "  AND state NOT IN ('deleted','ready','rejected','failed','expired') "
+            "ORDER BY id",
+            {
+                "region": self._region or "",
+                "service_name": service_name,
+                "exclude_id": exclude_id,
+            },
+        ).to_list()
+        if not rows:
+            return None
+        row = rows[0]
+        row["private_dns_names"] = self._parse_private_dns_names(
+            row.get("private_dns_names")
+        )
+        return row
+
+    def count_private_endpoints_by_vpce(self, vpce_id: str) -> int:
+        """Count non-deleted rows (this region) referencing a vpce_id.
+
+        The worker will not delete an AWS endpoint while another row still
+        references it (reference counting by rows).
+        """
+        return int(
+            self._client.query(
+                "SELECT COUNT(*) FROM private_endpoints "
+                "WHERE region = :region AND vpce_id = :vpce_id "
+                "  AND state <> 'deleted'",
+                {"region": self._region or "", "vpce_id": vpce_id},
+            ).scalar()
+        )
+
+    def list_actionable_private_endpoints(self) -> list[dict]:
+        """Return rows the worker should look at (any non-terminal state)."""
+        rows = self._client.query(
+            "SELECT * FROM private_endpoints "
+            "WHERE region = :region AND state NOT IN ('deleted','ready','rejected','failed','expired') "
+            "ORDER BY id",
+            {"region": self._region or ""},
+        ).to_list()
+        for row in rows:
+            row["private_dns_names"] = self._parse_private_dns_names(
+                row.get("private_dns_names")
+            )
+        return rows
+
+    def list_active_private_endpoints(self) -> list[dict]:
+        """Every non-deleted row in this region, for reconciliation (PE6).
+
+        Unlike :meth:`list_actionable_private_endpoints` this includes ``ready``
+        rows, so a ready endpoint that vanished from AWS is noticed too.
+        """
+        rows = self._client.query(
+            "SELECT * FROM private_endpoints "
+            "WHERE region = :region AND state <> 'deleted' "
+            "ORDER BY id",
+            {"region": self._region or ""},
+        ).to_list()
+        for row in rows:
+            row["private_dns_names"] = self._parse_private_dns_names(
+                row.get("private_dns_names")
+            )
+        return rows
+
+    def update_private_endpoint_aws(
+        self,
+        endpoint_id: int,
+        *,
+        vpce_id: Optional[str] = None,
+        private_dns_names: Optional[list[str]] = None,
+        az_count: Optional[int] = None,
+    ) -> None:
+        """Persist AWS-returned fields (called by the worker)."""
+        dns_json = (
+            json.dumps(private_dns_names) if private_dns_names is not None else None
+        )
+        with self._client.session():
+            self._client.execute(
+                "UPDATE private_endpoints SET "
+                "vpce_id = COALESCE(:vpce_id, vpce_id), "
+                "private_dns_names = COALESCE(:dns, private_dns_names), "
+                "az_count = COALESCE(:az_count, az_count) "
+                "WHERE id = :id",
+                {
+                    "id": endpoint_id,
+                    "vpce_id": vpce_id,
+                    "dns": dns_json,
+                    "az_count": az_count,
+                },
+                raise_error=True,
+            )
+
+    def mark_private_endpoint_ready(
+        self,
+        endpoint_id: int,
+        *,
+        vpce_id: str,
+        private_dns_names: list[str],
+        az_count: int,
+        expected: Optional[str] = None,
+        lease_owner: Optional[str] = None,
+    ) -> bool:
+        """Transition to ``ready`` with the AWS fields (worker). Compare-and-set."""
+        clauses = ["id = :id"]
+        params: dict[str, object] = {
+            "id": endpoint_id,
+            "vpce_id": vpce_id,
+            "dns": json.dumps(private_dns_names),
+            "az_count": az_count,
+        }
+        if expected is not None:
+            clauses.append("state = :expected")
+            params["expected"] = expected
+        if lease_owner is not None:
+            clauses.append("lease_owner = :lease_owner")
+            params["lease_owner"] = lease_owner
+        with self._client.session():
+            result = self._client.execute(
+                "UPDATE private_endpoints SET state = 'ready', "
+                "vpce_id = :vpce_id, private_dns_names = :dns, az_count = :az_count, "
+                "ready_at = NOW(), error_message = NULL "
+                "WHERE " + " AND ".join(clauses),
+                params,
+                raise_error=True,
+            )
+        return result.rowcount == 1
+
+    def mark_private_endpoint_deleted(
+        self,
+        endpoint_id: int,
+        *,
+        expected: Optional[str] = None,
+        lease_owner: Optional[str] = None,
+    ) -> bool:
+        """Mark a row as ``deleted`` after the AWS endpoint is gone (worker).
+
+        Compare-and-set on ``expected`` / ``lease_owner`` when given, so a stale
+        worker step cannot resurrect or re-delete a row that moved on (PE5).
+        """
+        clauses = ["id = :id"]
+        params: dict[str, object] = {"id": endpoint_id}
+        if expected is not None:
+            clauses.append("state = :expected")
+            params["expected"] = expected
+        if lease_owner is not None:
+            clauses.append("lease_owner = :lease_owner")
+            params["lease_owner"] = lease_owner
+        with self._client.session():
+            result = self._client.execute(
+                "UPDATE private_endpoints SET state = 'deleted', "
+                "deleted_at = NOW(), lease_owner = NULL, lease_until = NULL "
+                "WHERE " + " AND ".join(clauses),
+                params,
+                raise_error=True,
+            )
+        return result.rowcount == 1

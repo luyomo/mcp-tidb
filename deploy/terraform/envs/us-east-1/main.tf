@@ -212,6 +212,62 @@ locals {
     { for k, m in module.service : k => m.security_group_id },
     { for k, m in module.service_client : k => m.security_group_id },
   )
+
+  # The endpoint worker creates customer VPC endpoints; only the regional
+  # tidb-mcp server may reach them on 4000.
+  endpoint_worker_client_sg_ids = [
+    for name in keys(local.service_security_group_ids) :
+    local.service_security_group_ids[name]
+    if name == "tidb-mcp"
+  ]
+}
+
+# Isolated endpoint worker: creates/deletes AWS PrivateLink endpoints from a
+# request table in the meta DB. Gets EC2 write permission; the admin backend
+# and MCP server do not. Exposes no network port.
+module "endpoint_worker" {
+  source = "../../modules/mcp-endpoint-worker"
+  count  = var.private_endpoints_enabled ? 1 : 0
+
+  name  = "endpoint-worker"
+  image = var.endpoint_worker_image
+
+  cluster_arn  = module.region.cluster_arn
+  cluster_name = module.region.cluster_name
+  vpc_id       = module.network.vpc_id
+
+  private_subnet_ids = module.network.private_subnet_ids
+
+  endpoint_subnets_by_az = module.network.endpoint_subnet_ids_by_az
+
+  meta_db_endpoint_security_group_id = module.network.meta_db_endpoint_security_group_id
+
+  customer_endpoint_client_sg_ids = local.endpoint_worker_client_sg_ids
+  allowed_service_owners          = var.tidb_cloud_service_owner_ids
+
+  environment = merge(
+    {
+      REGION                          = local.region_name
+      VPC_ID                          = module.network.vpc_id
+      ENDPOINT_SUBNETS_BY_AZ          = jsonencode(module.network.endpoint_subnet_ids_by_az)
+      ENDPOINT_ALLOWED_SERVICE_OWNERS = join(",", var.tidb_cloud_service_owner_ids)
+      WORKER_ID                       = "endpoint-worker-${local.region_short}"
+      # Least-privilege meta DB identity (design sections 5/9): the worker
+      # never uses root or the MCP server's user. TIDB_HOST is the same
+      # TiDB Cloud private hostname the MCP server uses; the user name must
+      # carry the TiDB Cloud prefix (PE19) and the password comes from Secrets
+      # Manager (endpoint_worker_secrets). MCP_DB_USERNAME is the name the
+      # worker must refuse to run as.
+      TIDB_HOST       = var.services["tidb-mcp"].environment["TIDB_HOST"]
+      TIDB_USERNAME   = var.endpoint_worker_db_username
+      MCP_DB_USERNAME = var.services["tidb-mcp"].environment["TIDB_USERNAME"]
+    },
+    var.endpoint_worker_extra_environment,
+  )
+
+  secrets = var.endpoint_worker_secrets
+
+  tags = var.tags
 }
 
 module "cloudflared" {

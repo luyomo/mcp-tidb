@@ -12,6 +12,8 @@ export interface Connection {
   region: string
   /** True when the endpoint is reachable from any region (a public endpoint). */
   is_public: boolean
+  /** private_endpoints.id when reached over PrivateLink; null = public. */
+  private_endpoint_id: number | null
 }
 
 export interface ConnectionUser {
@@ -31,6 +33,8 @@ export interface ConnectionPayload {
   description: string
   /** True when the endpoint is reachable from any region. */
   is_public: boolean
+  /** private_endpoints.id when reached over PrivateLink; null = public. */
+  private_endpoint_id: number | null
 }
 
 export interface ConnectionCreatePayload extends ConnectionPayload {
@@ -168,4 +172,37 @@ export interface ApiKeyUpdatePayload {
   secret?: string
   /** Required only when `secret` is set. */
   k_user?: string
+}
+
+// -- Private endpoints (AWS PrivateLink) --------------------------------------
+
+export interface PrivateEndpoint {
+  id: number
+  display_name: string
+  cluster_type: string
+  service_name: string
+  state: string
+  vpce_id: string | null
+  private_dns_names: string[]
+  az_count: number | null
+  error_message: string | null
+  kind: string
+  used_by: number
+  requested_at: string | null
+  ready_at: string | null
+}
+
+export interface PrivateEndpointCreatePayload {
+  display_name: string
+  cluster_type: string
+  service_name: string
+}
+
+export interface PrivateEndpointOptions {
+  region: string
+  plan: string
+  limit: number
+  used: number
+  allowed_cluster_types: string[]
+  shared_starter: { id: number; private_dns_names: string[] } | null
 }

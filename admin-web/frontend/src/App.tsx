@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { ConnectionsPage } from './pages/ConnectionsPage'
+import { PrivateEndpointsPage } from './pages/PrivateEndpointsPage'
 import { UnlockApprovalPage } from './pages/UnlockApprovalPage'
 import { rememberReturnTo } from './auth/config'
 
@@ -9,9 +10,12 @@ function isUnlockRequest(): boolean {
   return new URLSearchParams(window.location.search).get('unlock') === '1'
 }
 
+type Page = 'connections' | 'private-endpoints'
+
 function App() {
   const auth = useAuth()
   const [unlockMode, setUnlockMode] = useState(isUnlockRequest)
+  const [page, setPage] = useState<Page>('connections')
 
   // The approval params arrive either directly (already signed in) or via
   // `onSigninCallback` restoring them after the Keycloak redirect; re-check once
@@ -67,7 +71,15 @@ function App() {
     return <UnlockApprovalPage onDone={exitUnlock} />
   }
 
-  return <ConnectionsPage />
+  if (page === 'private-endpoints') {
+    return <PrivateEndpointsPage onBack={() => setPage('connections')} />
+  }
+
+  return (
+    <ConnectionsPage
+      onNavigateToPrivateEndpoints={() => setPage('private-endpoints')}
+    />
+  )
 }
 
 export default App

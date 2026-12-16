@@ -28,20 +28,43 @@ class ForbiddenError(Exception):
     """The resource exists but belongs to a different owner."""
 
 
+class ConflictError(Exception):
+    """The request conflicts with current state (e.g. in-use resource)."""
+
+
 class ConnectionTestError(Exception):
     """The supplied credentials failed a live connection test."""
+
+
+class InvalidRequestError(Exception):
+    """The request is malformed (maps to HTTP 400)."""
+
+
+#: States from which a user DELETE is accepted (PE5).  ``creating`` / ``deleting``
+#: are mid-flight worker states and ``deleted`` is terminal; a DELETE from any of
+#: them is a 409 (``deleted`` rows are filtered out earlier and return 404).
+_DELETABLE_ENDPOINT_STATES = frozenset(
+    {"requested", "pending_acceptance", "ready", "failed", "rejected", "expired"}
+)
 
 
 class AdminService:
     """Owns the meta-database client and the ownership rules for the API."""
 
     def __init__(
-        self, *, mcp_server_url: str | None = None, region: str | None = None
+        self,
+        *,
+        mcp_server_url: str | None = None,
+        region: str | None = None,
+        private_endpoints_enabled: bool = False,
+        default_plan: str = "free",
     ) -> None:
         self._client = connect_meta_client()
         self._meta = MetaStore(self._client, region=region)
         self.mcp_server_url = (mcp_server_url or "").rstrip("/") or None
         self.region = region
+        self.private_endpoints_enabled = private_endpoints_enabled
+        self.default_plan = default_plan
 
     def close(self) -> None:
         self._client.disconnect()
@@ -189,8 +212,17 @@ class AdminService:
         cluster_name: str = "",
         region: str = "",
         is_public: bool = False,
+        private_endpoint_id: int | None = None,
         verify: ConnectionProbe | None = None,
     ) -> dict[str, Any]:
+        # If a private endpoint is selected, validate it is ready, in this
+        # region, owned by the caller (or shared), and that the connection host
+        # matches one of its private DNS names. Force is_public off.
+        if private_endpoint_id is not None:
+            is_public = False
+            self._validate_private_endpoint_for_connection(
+                sub, private_endpoint_id, endpoint
+            )
         # Verify before persisting: never store unreachable credentials. The
         # probe always runs through this deployment's regional MCP.
         (verify or self.test_connection)(
@@ -210,6 +242,7 @@ class AdminService:
             cluster_name=cluster_name,
             region=self.region or "",
             is_public=is_public,
+            private_endpoint_id=private_endpoint_id,
         )
         self._meta.insert_connection_user_v2(
             pt_id=db_id,
@@ -233,8 +266,14 @@ class AdminService:
         cluster_name: str = "",
         region: str = "",
         is_public: bool = False,
+        private_endpoint_id: int | None = None,
     ) -> dict[str, Any]:
         self._owned_connection(sub, db_id)
+        if private_endpoint_id is not None:
+            is_public = False
+            self._validate_private_endpoint_for_connection(
+                sub, private_endpoint_id, endpoint
+            )
         self._meta.update_connection(
             db_id,
             db_name=db_name,
@@ -245,12 +284,178 @@ class AdminService:
             cluster_name=cluster_name,
             region=self.region or "",
             is_public=is_public,
+            private_endpoint_id=private_endpoint_id,
         )
         return self._owned_connection(sub, db_id)
 
     def delete_connection(self, sub: str, db_id: int) -> None:
         self._owned_connection(sub, db_id)
         self._meta.delete_connection(db_id)
+
+    # -- private endpoints ----------------------------------------------------
+
+    def _owned_private_endpoint(self, sub: str, endpoint_id: int) -> dict[str, Any]:
+        row = self._meta.get_private_endpoint(endpoint_id, sub=sub)
+        if row is None:
+            raise NotFoundError(f"No private endpoint with id={endpoint_id}")
+        return row
+
+    @staticmethod
+    def _private_endpoint_out(row: dict[str, Any]) -> dict[str, Any]:
+        """Shape a private_endpoint row for the API (no internal columns)."""
+        return {
+            "id": int(row["id"]),
+            "display_name": row["display_name"],
+            "cluster_type": row["cluster_type"],
+            "service_name": row["service_name"],
+            "state": row["state"],
+            "vpce_id": row.get("vpce_id"),
+            "private_dns_names": list(row.get("private_dns_names") or []),
+            "az_count": row.get("az_count"),
+            "error_message": row.get("error_message"),
+            "kind": row["kind"],
+            "used_by": int(row.get("used_by") or 0),
+            "requested_at": (
+                row["requested_at"].isoformat() if row.get("requested_at") else None
+            ),
+            "ready_at": (row["ready_at"].isoformat() if row.get("ready_at") else None),
+        }
+
+    def _validate_private_endpoint_for_connection(
+        self, sub: str, endpoint_id: int, endpoint_host: str
+    ) -> None:
+        """Check an endpoint is ready, in-region, owned/shared, and host matches."""
+        row = self._owned_private_endpoint(sub, endpoint_id)
+        if row["state"] != "ready":
+            raise ForbiddenError(
+                f"Private endpoint {endpoint_id} is not ready (state={row['state']})"
+            )
+        if row.get("region") and self.region and row["region"] != self.region:
+            raise ForbiddenError("Private endpoint belongs to a different region")
+        dns_names = row.get("private_dns_names") or []
+        host = endpoint_host.strip().lower()
+        if not any(
+            host == d.lower() or host.endswith("." + d.lower()) for d in dns_names
+        ):
+            raise ForbiddenError(
+                "Connection host does not match the private endpoint's DNS names"
+            )
+
+    def list_private_endpoints(self, sub: str) -> list[dict[str, Any]]:
+        return [
+            self._private_endpoint_out(row)
+            for row in self._meta.list_private_endpoints(sub)
+        ]
+
+    def get_private_endpoint_options(self, sub: str) -> dict[str, Any]:
+        plan = self._meta.get_plan(sub, default_plan=self.default_plan)
+        used = self._meta.count_dedicated_endpoints(sub)
+        # Find the region's shared_starter row (if seeded).
+        shared = None
+        for row in self._meta.list_private_endpoints(sub):
+            if row["kind"] == "shared_starter":
+                shared = {
+                    "id": int(row["id"]),
+                    "private_dns_names": list(row.get("private_dns_names") or []),
+                }
+                break
+        return {
+            "region": self.region or "",
+            "plan": plan["code"],
+            "limit": int(plan["max_private_endpoints"]),
+            "used": used,
+            "allowed_cluster_types": ["essential", "dedicated", "premium"],
+            "shared_starter": shared,
+        }
+
+    def create_private_endpoint(
+        self,
+        sub: str,
+        *,
+        display_name: str,
+        cluster_type: str,
+        service_name: str,
+    ) -> dict[str, Any]:
+        if not self.region:
+            raise RuntimeError("MCP_ADMIN_REGION is required")
+        # Reject a service name from another region with a clear 400 (fast
+        # feedback); the worker re-checks this authoritatively.
+        expected_prefix = f"com.amazonaws.vpce.{self.region}."
+        if not service_name.startswith(expected_prefix):
+            raise InvalidRequestError(
+                f"service_name must belong to region {self.region} "
+                f"({expected_prefix}...)."
+            )
+        if cluster_type == "starter":
+            raise ForbiddenError(
+                "Starter clusters use the shared endpoint; do not create a dedicated one."
+            )
+        # Plan limit + pending-request throttle.
+        plan = self._meta.get_plan(sub, default_plan=self.default_plan)
+        limit = int(plan["max_private_endpoints"])
+        used = self._meta.count_dedicated_endpoints(sub)
+        if used >= limit:
+            raise ForbiddenError(
+                f"Plan '{plan['code']}' allows {limit} private endpoint(s); "
+                f"you already have {used}."
+            )
+        pending = self._meta.count_pending_private_endpoints(sub)
+        if pending >= 2:
+            raise ForbiddenError(
+                "You already have 2 private endpoint requests in progress; "
+                "wait for them to finish."
+            )
+        endpoint_id = self._meta.insert_private_endpoint(
+            sub=sub,
+            region=self.region,
+            kind="dedicated",
+            cluster_type=cluster_type,
+            display_name=display_name,
+            service_name=service_name,
+        )
+        self._meta.insert_private_endpoint_event(
+            endpoint_id=endpoint_id,
+            actor=sub,
+            action="requested",
+            detail=f"service_name={service_name}",
+        )
+        row = self._meta.get_private_endpoint(endpoint_id, sub=sub)
+        assert row is not None
+        return self._private_endpoint_out(row)
+
+    def get_private_endpoint(self, sub: str, endpoint_id: int) -> dict[str, Any]:
+        return self._private_endpoint_out(
+            self._owned_private_endpoint(sub, endpoint_id)
+        )
+
+    def delete_private_endpoint(self, sub: str, endpoint_id: int) -> None:
+        row = self._owned_private_endpoint(sub, endpoint_id)
+        if row["kind"] == "shared_starter":
+            raise ForbiddenError("The shared starter endpoint cannot be deleted.")
+        if row["state"] not in _DELETABLE_ENDPOINT_STATES:
+            raise ConflictError(
+                f"A private endpoint in state '{row['state']}' cannot be deleted."
+            )
+        if self._meta.count_connections_using_endpoint(endpoint_id) > 0:
+            raise ConflictError(
+                "This private endpoint is used by one or more connections; "
+                "remove them before deleting."
+            )
+        # Compare-and-set: only move the row if it is still in the state we just
+        # read. The worker may have advanced it (e.g. recorded a vpce_id) in the
+        # meantime; a 0-row write means it moved on, so return 409 instead of
+        # clobbering the newer state and orphaning a live endpoint (PE21).
+        if not self._meta.set_private_endpoint_state(
+            endpoint_id, "delete_requested", expected=row["state"]
+        ):
+            raise ConflictError(
+                "The private endpoint changed state; refresh and try again."
+            )
+        self._meta.insert_private_endpoint_event(
+            endpoint_id=endpoint_id,
+            actor=sub,
+            action="delete_requested",
+        )
 
     # -- database users (credentials) ----------------------------------------
 

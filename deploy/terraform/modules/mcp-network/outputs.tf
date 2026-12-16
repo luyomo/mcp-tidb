@@ -10,6 +10,19 @@ output "private_subnet_ids" {
   value = [for az in local.azs : aws_subnet.private[az].id]
 }
 
+output "private_subnet_ids_by_az" {
+  description = "Map of AZ -> private subnet ID, for services that must match a service endpoint's AZs (e.g. the endpoint worker)"
+  value       = { for az, s in aws_subnet.private : az => s.id }
+}
+
+output "endpoint_subnet_ids_by_az" {
+  description = "Map of AZ -> subnet ID for customer VPC endpoints: private subnets plus endpoint-only subnets (private wins on overlap). Covers service AZs even when they are outside the VPC's own AZs."
+  value = merge(
+    { for az, s in aws_subnet.endpoint : az => s.id },
+    { for az, s in aws_subnet.private : az => s.id },
+  )
+}
+
 output "public_subnet_ids" {
   value = [for az in local.azs : aws_subnet.public[az].id]
 }

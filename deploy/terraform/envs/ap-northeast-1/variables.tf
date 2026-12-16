@@ -49,6 +49,11 @@ variable "meta_db_endpoint_service_name" {
   description = "TiDB Cloud private endpoint service name for the regional meta DB"
   type        = string
   default     = null
+
+  validation {
+    condition     = !var.private_endpoints_enabled || var.meta_db_endpoint_service_name != null
+    error_message = "meta_db_endpoint_service_name must be set when private_endpoints_enabled is true (the endpoint worker reaches the meta DB over PrivateLink)."
+  }
 }
 
 variable "endpoint_only_azs" {
@@ -121,4 +126,52 @@ variable "tags" {
     Project   = "mcp"
     ManagedBy = "terraform"
   }
+}
+
+# --- Private endpoints (isolated endpoint worker) --------------------------
+
+variable "private_endpoints_enabled" {
+  description = "Deploy the endpoint worker and allow users to create AWS PrivateLink endpoints to TiDB Cloud clusters"
+  type        = bool
+  default     = false
+}
+
+variable "endpoint_worker_image" {
+  description = "Endpoint worker container image"
+  type        = string
+  default     = ""
+}
+
+variable "endpoint_worker_db_username" {
+  description = "Least-privilege meta DB user for the endpoint worker, e.g. \"<PREFIX>.mcp_endpoint_worker\" (PREFIX is the TiDB Cloud username prefix)"
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !var.private_endpoints_enabled || var.endpoint_worker_db_username != ""
+    error_message = "endpoint_worker_db_username must be set when private_endpoints_enabled is true."
+  }
+}
+
+variable "tidb_cloud_service_owner_ids" {
+  description = "AWS account IDs that own the TiDB Cloud VPC endpoint services in this region; the worker refuses endpoints from any other owner"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = !var.private_endpoints_enabled || length(var.tidb_cloud_service_owner_ids) > 0
+    error_message = "tidb_cloud_service_owner_ids must be non-empty when private_endpoints_enabled is true."
+  }
+}
+
+variable "endpoint_worker_extra_environment" {
+  description = "Extra non-secret environment variables for the endpoint worker (e.g. ENDPOINT_ACCEPTANCE_TIMEOUT_DAYS, ENDPOINT_POLL_SECONDS)"
+  type        = map(string)
+  default     = {}
+}
+
+variable "endpoint_worker_secrets" {
+  description = "Env var name -> Secrets Manager reference for the endpoint worker (TIDB_HOST, TIDB_USER, TIDB_PASSWORD, etc.)"
+  type        = map(string)
+  default     = {}
 }

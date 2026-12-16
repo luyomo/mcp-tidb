@@ -9,6 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,7 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from .auth import OIDCVerifier
 from .config import load_settings
 from .routes import api_router
-from .service import AdminService, ConnectionTestError, ForbiddenError, NotFoundError
+from .service import (
+    AdminService,
+    ConflictError,
+    ConnectionTestError,
+    ForbiddenError,
+    InvalidRequestError,
+    NotFoundError,
+)
 
 load_dotenv()
 
@@ -43,7 +51,10 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("MCP_ADMIN_REGION is required")
     log.info("Connecting to meta database...")
     app.state.service = AdminService(
-        mcp_server_url=settings.mcp_server_url, region=settings.region
+        mcp_server_url=settings.mcp_server_url,
+        region=settings.region,
+        private_endpoints_enabled=settings.private_endpoints_enabled,
+        default_plan=settings.default_plan,
     )
     try:
         app.state.service.assert_deployment_region()
@@ -68,8 +79,11 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/api/config", tags=["meta"])
-    def public_config() -> dict[str, str]:
-        return {"region": settings.region or ""}
+    def public_config() -> dict[str, object]:
+        return {
+            "region": settings.region or "",
+            "private_endpoints_enabled": settings.private_endpoints_enabled,
+        }
 
     @app.exception_handler(NotFoundError)
     async def _not_found(_request: Request, exc: NotFoundError) -> JSONResponse:
@@ -79,9 +93,34 @@ def create_app() -> FastAPI:
     async def _forbidden(_request: Request, exc: ForbiddenError) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": str(exc)})
 
+    @app.exception_handler(ConflictError)
+    async def _conflict(_request: Request, exc: ConflictError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(ConnectionTestError)
     async def _test_failed(_request: Request, exc: ConnectionTestError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(InvalidRequestError)
+    async def _invalid_request(
+        _request: Request, exc: InvalidRequestError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    async def _body_validation(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # FastAPI defaults to 422; this API's contract (design §6) uses 400 for a
+        # malformed request body. Only the field location and message are echoed,
+        # never the offending value, so nothing request-derived leaks.
+        detail = "; ".join(
+            f"{'.'.join(str(part) for part in err.get('loc', []))}: {err.get('msg', '')}"
+            for err in exc.errors()
+        )
+        return JSONResponse(
+            status_code=400, content={"detail": detail or "Invalid request body"}
+        )
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:

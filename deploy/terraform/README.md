@@ -33,6 +33,7 @@ VPC mcp-<short>  (apne1: 10.60.0.0/16, use1: 10.61.0.0/16)
 | `modules/mcp-region` | ECS cluster, Service Connect namespace, Cloudflare tunnel + ingress rules + DNS records, tunnel token in Secrets Manager, cloudflared roles/logs |
 | `modules/mcp-cloudflared` | The cloudflared task definition + ECS service, kept out of `mcp-region` so the environment can order its redeploy after the services (R26) |
 | `modules/mcp-service` | One service with public and optional internal Service Connect ports, dedicated roles, security group and logs |
+| `modules/mcp-endpoint-worker` | Optional isolated worker that creates/deletes AWS PrivateLink endpoints to TiDB Cloud clusters; no network port, pulls work from the meta DB |
 | `envs/ap-northeast-1` | Tokyo: `module.network` + `module.region` + `module.service`/`module.service_client` + `module.cloudflared` |
 | `envs/us-east-1` | us-east-1: same, different CIDR and names |
 
@@ -124,6 +125,46 @@ terraform apply
   process and stop the old task before deployment. A restart clears its RAM-only
   unlock state; users must approve again.
 
+## Private endpoints (optional)
+
+Set `private_endpoints_enabled = true` to deploy the isolated endpoint worker
+(`modules/mcp-endpoint-worker`). It lets users create AWS PrivateLink endpoints
+to their own TiDB Cloud clusters from the admin page, without giving the admin
+backend or MCP server any EC2 write permission.
+
+How it works:
+
+- The admin backend writes a request row to the meta DB (`private_endpoints`)
+  and returns `202`; it never calls EC2.
+- The worker polls that table (pull model), re-validates every request
+  (region, owner allowlist, AZ overlap, plan limit) and only then calls EC2.
+  It exposes **no network port** and is not on Service Connect.
+- The worker's task role is the only principal with `ec2:CreateVpcEndpoint`,
+  `ec2:ModifyVpcEndpoint` and `ec2:DeleteVpcEndpoints`, and every write is
+  scoped by the `mcp:owner = endpoint-worker` tag and this VPC. Endpoints
+  created out of band are never touched.
+- The worker's security group has **no ingress**; egress is HTTPS (443) plus
+  TCP 4000 to the regional meta DB endpoint. Customer endpoints get their own
+  SG (`<cluster>-endpoint-worker-customer-endpoints-sg`) whose only ingress is
+  TCP 4000 from the regional `tidb-mcp` service SG.
+
+Required settings (all four together, enforced by variable validation):
+
+- `private_endpoints_enabled = true`
+- `endpoint_worker_image` — the worker image, e.g. `yomo-mcp-endpoint-worker:<tag>`
+- `tidb_cloud_service_owner_ids` — AWS account IDs that own the TiDB Cloud VPC
+  endpoint services in this region; the worker rejects any other owner
+- `meta_db_endpoint_service_name` — already required for the meta DB; the worker
+  reaches the same DB so it also needs `endpoint_worker_secrets` with the same
+  DB credentials as the MCP server
+
+Coordination flows only through the meta DB, so the design ports to EKS without
+code changes: all IDs (VPC, subnets, SG) come from configuration, and no
+ECS-only API is used in the worker code.
+
+When disabled (the default) the module is not created at all
+(`count = 0`), so existing regions are unaffected.
+
 ## Notes
 
 - Cost of the network: one NAT gateway is about USD 0.045/h (≈ 33/month) plus
@@ -156,3 +197,9 @@ terraform apply
   users must approve again.
 - If a new service added out-of-band still 502s, force a redeploy manually:
   `aws ecs update-service --cluster mcp-<short> --service cloudflared --force-new-deployment`.
+- **Destroying the endpoint worker does not delete the customer VPC endpoints it
+  created for users.** They carry the `mcp:owner = endpoint-worker` tag, so find
+  and delete them explicitly before/after `terraform destroy`:
+  `aws ec2 describe-vpc-endpoints --filters Name=tag:mcp:owner,Values=endpoint-worker`
+  then `aws ec2 delete-vpc-endpoints --vpc-endpoint-ids <ids>`. Terraform only
+  manages the worker and its SGs, not the per-user endpoints.

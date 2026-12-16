@@ -170,3 +170,10 @@ export const MessageCircle = (props: IconProps) => (
     <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
   </svg>
 )
+
+export const ArrowLeft = (props: IconProps) => (
+  <svg {...base(props)}>
+    <path d="m12 19-7-7 7-7" />
+    <path d="M19 12H5" />
+  </svg>
+)

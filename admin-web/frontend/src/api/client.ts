@@ -15,6 +15,9 @@ import type {
   PassphraseChangeResult,
   PassphraseResetResult,
   PassphraseVerifyResult,
+  PrivateEndpoint,
+  PrivateEndpointCreatePayload,
+  PrivateEndpointOptions,
   UnlockResult,
 } from '../types'
 
@@ -124,7 +127,10 @@ export const api = {
   me: (token: string) => request<{ sub: string }>(token, '/api/me'),
 
   getConfig: (token: string) =>
-    request<{ region: string }>(token, '/api/config'),
+    request<{ region: string; private_endpoints_enabled: boolean }>(
+      token,
+      '/api/config',
+    ),
 
   argon2Salt: (token: string) =>
     request<{ argon2_salt: string }>(token, '/api/argon2-salt'),
@@ -242,4 +248,27 @@ export const api = {
 
   deleteApiKey: (token: string, id: number) =>
     request<void>(token, `/api/api-keys/${id}`, { method: 'DELETE' }),
+
+  // -- private endpoints ---------------------------------------------------
+
+  listPrivateEndpoints: (token: string) =>
+    request<PrivateEndpoint[]>(token, '/api/private-endpoints'),
+
+  getPrivateEndpointOptions: (token: string) =>
+    request<PrivateEndpointOptions>(token, '/api/private-endpoints/options'),
+
+  createPrivateEndpoint: (
+    token: string,
+    payload: PrivateEndpointCreatePayload,
+  ) =>
+    request<PrivateEndpoint>(token, '/api/private-endpoints', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getPrivateEndpoint: (token: string, id: number) =>
+    request<PrivateEndpoint>(token, `/api/private-endpoints/${id}`),
+
+  deletePrivateEndpoint: (token: string, id: number) =>
+    request<void>(token, `/api/private-endpoints/${id}`, { method: 'DELETE' }),
 }
