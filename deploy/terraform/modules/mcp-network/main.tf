@@ -146,14 +146,47 @@ resource "aws_vpc_security_group_ingress_rule" "meta_db_clients" {
   description                  = "TiDB meta DB from an approved app service"
 }
 
+# Endpoint-only subnets (10.x.200.0/24, ...): they hold the meta DB endpoint's
+# network interfaces when the service is not offered in the VPC's own AZs.
+resource "aws_subnet" "endpoint" {
+  for_each = { for i, az in var.endpoint_only_azs : az => i }
+
+  vpc_id            = aws_vpc.this.id
+  availability_zone = each.key
+  cidr_block        = cidrsubnet(var.cidr, 8, 200 + each.value)
+  tags              = merge(var.tags, { Name = "${var.name}-endpoint-${each.key}", Tier = "endpoint" })
+}
+
+data "aws_vpc_endpoint_service" "meta_db" {
+  count        = var.meta_db_endpoint_service_name == null ? 0 : 1
+  service_name = var.meta_db_endpoint_service_name
+}
+
+locals {
+  # One subnet per AZ the endpoint service supports (private subnets first).
+  meta_db_endpoint_subnet_ids = var.meta_db_endpoint_service_name == null ? [] : [
+    for az, id in merge(
+      { for az, s in aws_subnet.endpoint : az => s.id },
+      { for az, s in aws_subnet.private : az => s.id },
+    ) : id if contains(data.aws_vpc_endpoint_service.meta_db[0].availability_zones, az)
+  ]
+}
+
 resource "aws_vpc_endpoint" "meta_db" {
   count = var.meta_db_endpoint_service_name == null ? 0 : 1
+
+  lifecycle {
+    precondition {
+      condition     = length(local.meta_db_endpoint_subnet_ids) > 0
+      error_message = "The meta DB endpoint service is offered in none of this VPC's AZs; add one of its AZs to endpoint_only_azs."
+    }
+  }
 
   vpc_id              = aws_vpc.this.id
   service_name        = var.meta_db_endpoint_service_name
   vpc_endpoint_type   = "Interface"
   private_dns_enabled = var.meta_db_private_dns_enabled
-  subnet_ids          = [for az in local.azs : aws_subnet.private[az].id]
+  subnet_ids          = local.meta_db_endpoint_subnet_ids
   security_group_ids  = [aws_security_group.meta_db_endpoint[0].id]
   tags                = merge(var.tags, { Name = "${var.name}-meta-db-endpoint" })
 }

@@ -35,6 +35,45 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Guards the SPA against a login redirect loop (R25).
+ *
+ * A permanent 401 (e.g. the Keycloak client lacks the ``tidb-mcp-unlock``
+ * audience mapper) used to bounce the user through Keycloak every few seconds
+ * with no message.  We allow at most one redirect per tab session and then
+ * surface the reason.  sessionStorage survives the redirect round-trip, and any
+ * successful response clears the flag so a later genuine expiry still
+ * re-authenticates.
+ */
+const UNAUTHORIZED_REDIRECT_KEY = 'mcp-admin:401-redirect'
+
+/** Whether the token was already rejected once and a redirect was triggered. */
+export function hasRedirectedAfterUnauthorized(): boolean {
+  try {
+    return window.sessionStorage.getItem(UNAUTHORIZED_REDIRECT_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** Remember that we already sent the user to Keycloak for a rejected token. */
+export function markRedirectedAfterUnauthorized(): void {
+  try {
+    window.sessionStorage.setItem(UNAUTHORIZED_REDIRECT_KEY, '1')
+  } catch {
+    /* sessionStorage unavailable (e.g. private mode) - best effort */
+  }
+}
+
+/** Clear the guard once a request succeeds, so later expiries can redirect. */
+export function clearUnauthorizedRedirectGuard(): void {
+  try {
+    window.sessionStorage.removeItem(UNAUTHORIZED_REDIRECT_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
 async function request<T>(
   token: string,
   path: string,
@@ -49,6 +88,7 @@ async function request<T>(
     },
   })
   if (response.status === 204) {
+    clearUnauthorizedRedirectGuard()
     return undefined as T
   }
   const text = await response.text()
@@ -76,6 +116,7 @@ async function request<T>(
           (text || response.statusText)
     throw new ApiError(response.status, message, code)
   }
+  clearUnauthorizedRedirectGuard()
   return body as T
 }
 

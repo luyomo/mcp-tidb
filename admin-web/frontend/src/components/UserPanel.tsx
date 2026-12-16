@@ -44,7 +44,10 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
   const [showAddPw, setShowAddPw] = useState(false)
   const [showAddPass, setShowAddPass] = useState(false)
 
-  const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -175,7 +178,16 @@ export function UserPanel({ token, connectionId, onUnauthorized }: Props) {
         )}
       </div>
 
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error">
+          {error}
+          {needsSignIn && (
+            <button type="button" className="ghost" onClick={signInAgain}>
+              Sign in again
+            </button>
+          )}
+        </p>
+      )}
 
       {loading ? (
         <p className="muted">Loading…</p>

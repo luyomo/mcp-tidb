@@ -235,5 +235,15 @@ resource "aws_ecs_service" "this" {
     }
   }
 
+  # Service Connect gives a task only the endpoints that existed when it started,
+  # so a running client keeps a frozen view of the namespace.  Redeploy this
+  # service when the discovery names it must resolve change (R26).  `triggers`
+  # only makes the diff non-empty; force_new_deployment turns that in-place
+  # update into new tasks.
+  force_new_deployment = true
+  triggers = {
+    service_connect_names = sha1(jsonencode(sort(var.service_connect_names)))
+  }
+
   tags = local.tags
 }

@@ -71,6 +71,7 @@ export function UnlockApprovalPage({ onDone }: Props) {
 
   const [keys, setKeys] = useState<KeyInfo[]>([])
   const [available, setAvailable] = useState(true)
+  const [unavailableReason, setUnavailableReason] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -87,7 +88,10 @@ export function UnlockApprovalPage({ onDone }: Props) {
     void signinRedirect()
   }, [signinRedirect])
 
-  const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
   const reauthenticate = useCallback(async () => {
     // A popup opened here (after Argon2 derivation + a failed API call) is
     // outside the original click's user activation, so browsers block it. Use a
@@ -106,6 +110,7 @@ export function UnlockApprovalPage({ onDone }: Props) {
       const data = await api.listKeys(token)
       setKeys(data.keys)
       setAvailable(data.unlock_available)
+      setUnavailableReason(data.unlock_message ?? null)
       setSelected((prev) => {
         if (prev.size) return prev
         const owned = new Set(data.keys.map((key) => key.user_id))
@@ -224,8 +229,9 @@ export function UnlockApprovalPage({ onDone }: Props) {
           <div className="warning">
             <AlertTriangle width={16} height={16} className="warn-icon" />
             <span>
-              The MCP server could not be reached, so the unlock state below may be
-              stale.
+              {unavailableReason
+                ? `${unavailableReason} The unlock state below may be stale.`
+                : 'The MCP server could not be reached, so the unlock state below may be stale.'}
             </span>
           </div>
         )}
@@ -240,7 +246,16 @@ export function UnlockApprovalPage({ onDone }: Props) {
           </div>
         )}
 
-        {error && <p className="error">{error}</p>}
+        {error && (
+          <p className="error">
+            {error}
+            {needsSignIn && (
+              <button type="button" className="ghost" onClick={signInAgain}>
+                Sign in again
+              </button>
+            )}
+          </p>
+        )}
 
         {loading ? (
           <p className="muted">Loading…</p>

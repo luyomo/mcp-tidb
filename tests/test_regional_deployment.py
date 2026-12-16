@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import ipaddress
 import os
 import signal
 import sys
 import time
 import types
+import urllib.error
 from pathlib import Path
 
 import jwt
@@ -718,17 +720,345 @@ def test_rollout_docs_and_env_cover_new_variables():
         assert "YOMO_MCP_AUDIENCE" in tfvars, env
 
 
-# --- R10: Keycloak doc/script provision the regional audience -------------
+# --- R21: Keycloak doc uses one shared audience + fixed clients -----------
 
 
-def test_keycloak_doc_provisions_regional_audience():
-    """R10: a realm default client scope carries the regional audience mappers."""
+def test_keycloak_doc_uses_shared_audience_and_fixed_clients():
+    """R21: the doc must describe the live realm, not the old per-region design.
+
+    One shared MCP audience on fixed clients, DCR disabled by a never-matching
+    trusted host, the admin-only unlock mapper, and bare Web origins.
+    """
     doc = (REPO_ROOT / "docs" / "keycloak-mcp-realm.md").read_text()
-    assert "mcp-resource-audience" in doc
-    # The regional audience scope is added to the realm default scopes so that
-    # dynamically registered clients inherit it.
-    assert "default-default-client-scopes/$AUD_SCOPE_ID" in doc
-    # One audience mapper per region, driven by $REGION.
-    assert "$REGION.tidbkit.com" in doc
-    # The legacy single-hostname per-client mapper must be gone.
-    assert '"included.custom.audience": "https://mcp.tidbkit.com"' not in doc
+    # One shared audience for every region (the value every YOMO_MCP_AUDIENCE uses).
+    assert "https://mcp.tidbkit.com" in doc
+    # The old per-region default scope and per-region MCP audiences are gone.
+    assert "mcp-resource-audience" not in doc
+    assert "$REGION.tidbkit.com" not in doc
+    # DCR is disabled through a trusted host (192.0.2.1, TEST-NET-1) that never
+    # matches a real registration request.
+    assert "192.0.2.1" in doc
+    # The admin-only unlock audience mapper stays, on the access token.
+    assert '"included.custom.audience": "tidb-mcp-unlock"' in doc
+    # Web origins are bare origins with no path (redirect URIs keep the /* form).
+    assert (
+        '"webOrigins": ["http://localhost:5173", '
+        '"https://mcp-admin-us-east-1.tidbkit.com", '
+        '"https://mcp-admin-ap-northeast-1.tidbkit.com"]' in doc
+    )
+    # Fixed-client onboarding documented (DCR is off).
+    assert "claude mcp add" in doc
+    assert "--client-id" in doc and "--callback-port" in doc
+
+
+# --- TLS for TiDB Cloud private endpoint hosts ------------------------------
+
+
+def test_serverless_host_pattern_covers_private_endpoints():
+    """Private endpoint hosts must get TLS like public ones (Starter rejects plaintext)."""
+    from pytidb.utils import TIDB_SERVERLESS_HOST_PATTERN as pattern
+
+    for host in (
+        "gateway01.ap-northeast-1.prod.aws.tidbcloud.com",
+        "gateway01.privatelink.us-east-1.prod.aws.tidbcloud.com",
+        "gateway01-privatelink.us-east-1.prod.aws.tidbcloud.com",
+    ):
+        assert pattern.match(host), host
+    for host in ("mydb.example.com", "127.0.0.1", "tidb.internal"):
+        assert not pattern.match(host), host
+
+
+# ===========================================================================
+# Round 4 — tests for R23, R24, R25, R26, R27
+# ===========================================================================
+
+
+# --- R23: /unlock-status is read-only (no freshness), /unlock stays fresh ---
+
+
+def test_unlock_status_needs_no_freshness_but_unlock_does(
+    internal_state, rsa_key, monkeypatch
+):
+    """R23: a silently renewed token (stale ``auth_time``) must still read status.
+
+    The admin SPA renews tokens without a new login, so ``auth_time`` stays put;
+    requiring freshness on the read-only ``/unlock-status`` made every status
+    call fail 10 minutes after login.  ``/unlock`` must still demand it.
+    """
+    store = _FakeUnlockStore()
+    monkeypatch.setattr(server, "get_unlock_store", lambda: store)
+    stale = make_token(rsa_key, base_claims(auth_time=int(time.time()) - 3600))
+    client = TestClient(_internal_app())
+    assert client.get("/unlock-status", headers=_auth(stale)).status_code == 200
+    assert client.post("/unlock", headers=_auth(stale), json={}).status_code == 403
+
+
+def test_unlock_status_still_requires_mfa(internal_state, rsa_key, monkeypatch):
+    """R23 only relaxes freshness; ``/unlock-status`` stays MFA-gated."""
+    monkeypatch.setattr(server, "get_unlock_store", lambda: _FakeUnlockStore())
+    token = make_token(rsa_key, base_claims(amr=["pwd"]))
+    client = TestClient(_internal_app())
+    assert client.get("/unlock-status", headers=_auth(token)).status_code == 403
+
+
+# --- R24: admin distinguishes an auth rejection from an outage ---------------
+
+
+@pytest.fixture(scope="module")
+def admin_connections():
+    sys.path.insert(0, str(ADMIN_BACKEND))
+    try:
+        import app.routes.connections as connections  # noqa: PLC0415 - path set above
+    finally:
+        sys.path.remove(str(ADMIN_BACKEND))
+    return connections
+
+
+def _http_error(code: int, body: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        url="http://mcp-internal/unlock-status",
+        code=code,
+        msg="Forbidden",
+        hdrs=None,
+        fp=io.BytesIO(body.encode("utf-8")),
+    )
+
+
+def test_aggregate_unlock_status_reports_auth_rejection(admin_connections, monkeypatch):
+    """R24: an HTTPError is reported with the MCP reason, not as an outage."""
+
+    def _raise(*_args, **_kwargs):
+        raise _http_error(403, '{"error": "fresh authentication required"}')
+
+    monkeypatch.setattr(admin_connections, "_proxy_mcp", _raise)
+    available, unlocked, expires_in, message = (
+        admin_connections._aggregate_unlock_status(object(), "token")
+    )
+    assert available is False
+    assert unlocked == set()
+    assert expires_in is None
+    assert message is not None
+    assert "403" in message
+    assert "fresh authentication required" in message
+
+
+def test_aggregate_unlock_status_reports_unreachable(admin_connections, monkeypatch):
+    """R24: a connection error is still reported as an unreachable server."""
+
+    def _raise(*_args, **_kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(admin_connections, "_proxy_mcp", _raise)
+    _, _, _, message = admin_connections._aggregate_unlock_status(object(), "token")
+    assert message == "Could not reach this region's MCP server"
+
+
+# --- R25: machine-readable 401 codes + no silent SPA login loop -------------
+
+
+def _fake_verifier_request(verifier):
+    return types.SimpleNamespace(
+        app=types.SimpleNamespace(state=types.SimpleNamespace(verifier=verifier))
+    )
+
+
+def _credentials(admin_security):
+    return admin_security.HTTPAuthorizationCredentials(
+        scheme="Bearer", credentials="token"
+    )
+
+
+def test_admin_get_claims_reports_invalid_audience(admin_security):
+    """R25: a wrong ``aud`` yields ``invalid_audience`` so the SPA stops looping."""
+
+    def _verify(_token):
+        raise jwt.exceptions.InvalidAudienceError("bad audience")
+
+    request = _fake_verifier_request(types.SimpleNamespace(verify=_verify))
+    with pytest.raises(admin_security.HTTPException) as exc:
+        admin_security.get_claims(request, _credentials(admin_security))
+    assert exc.value.status_code == 401
+    assert exc.value.detail["code"] == admin_security.INVALID_AUDIENCE_CODE
+
+
+def test_admin_get_claims_reports_invalid_token(admin_security):
+    """R25: any other verification failure yields the generic ``invalid_token``."""
+
+    def _verify(_token):
+        raise ValueError("expired")
+
+    request = _fake_verifier_request(types.SimpleNamespace(verify=_verify))
+    with pytest.raises(admin_security.HTTPException) as exc:
+        admin_security.get_claims(request, _credentials(admin_security))
+    assert exc.value.status_code == 401
+    assert exc.value.detail["code"] == admin_security.INVALID_TOKEN_CODE
+
+
+def test_spa_redirects_at_most_once_on_persistent_401():
+    """R25: the SPA guards against a silent Keycloak login loop."""
+    client = (
+        REPO_ROOT / "admin-web" / "frontend" / "src" / "api" / "client.ts"
+    ).read_text()
+    assert "hasRedirectedAfterUnauthorized" in client
+    assert "markRedirectedAfterUnauthorized" in client
+    assert "sessionStorage" in client
+
+    mfa = (REPO_ROOT / "admin-web" / "frontend" / "src" / "auth" / "mfa.ts").read_text()
+    assert "invalid_audience" in mfa
+    assert "hasRedirectedAfterUnauthorized()" in mfa
+
+
+def test_spa_offers_sign_in_again_and_routes_panel_401s():
+    """R30: the hint has a working re-auth action and no panel bypasses the guard.
+
+    The R25 flag stays in sessionStorage until a request succeeds, so after the
+    operator fixes the audience mapper the tab must be able to fetch a new token
+    in one click: the action clears the guard, drops the stale session
+    (``removeUser``) and re-runs the login redirect.  The chat stream and the
+    passphrase panel must funnel their 401s through the same guard instead of
+    calling the bare redirect on every failure.
+    """
+    mfa = (REPO_ROOT / "admin-web" / "frontend" / "src" / "auth" / "mfa.ts").read_text()
+    # One-click re-auth: clear the guard, sign out, redirect for a fresh token.
+    assert "export function useSignInAgain" in mfa
+    assert "clearUnauthorizedRedirectGuard" in mfa
+    assert "removeUser()" in mfa
+    assert "signinRedirect()" in mfa
+    # The guard is a plain helper too, so the (non-hook) chat stream can reuse it.
+    assert "export function guardUnauthorized" in mfa
+    assert "export interface ApiErrorHandler" in mfa
+    assert "needsSignIn" in mfa
+
+    panel = (
+        REPO_ROOT
+        / "admin-web"
+        / "frontend"
+        / "src"
+        / "components"
+        / "PassphrasePanel.tsx"
+    ).read_text()
+    # Passphrase 401s go through the shared handler, not a bare redirect ...
+    assert "onUnauthorized()" not in panel
+    assert "handleError(err)" in panel
+    assert "Sign in again" in panel
+
+    chat = (
+        REPO_ROOT / "admin-web" / "frontend" / "src" / "components" / "ChatPanel.tsx"
+    ).read_text()
+    # ... and the chat stream applies the guard on its own 401s.
+    assert "guardUnauthorized" in chat
+    assert "handleError(err)" in chat
+    assert "useSignInAgain" in chat
+    assert "Sign in again" in chat
+
+
+# --- R26: cloudflared/internal clients redeploy on discovery-name change ----
+
+
+def test_service_connect_redeploy_trigger_present():
+    """R26: a discovery-name change redeploys cloudflared and each client, in order.
+
+    ``triggers`` alone only makes the diff non-empty; ECS starts new tasks only
+    when the update carries ForceNewDeployment, so ``force_new_deployment = true``
+    must sit next to every trigger.  The redeploy is also ordered: the cloudflared
+    module ``depends_on`` the service modules, and each client's
+    ``service_connect_names`` references its server's ``internal_discovery_names``
+    output, which orders the client after the server.
+    """
+    trigger = (
+        "service_connect_names = sha1(jsonencode(sort(var.service_connect_names)))"
+    )
+    cloudflared_main = (
+        REPO_ROOT / "deploy" / "terraform" / "modules" / "mcp-cloudflared" / "main.tf"
+    ).read_text()
+    service_main = (
+        REPO_ROOT / "deploy" / "terraform" / "modules" / "mcp-service" / "main.tf"
+    ).read_text()
+    # Each redeployable service carries the trigger and pairs it with a force.
+    for text in (cloudflared_main, service_main):
+        assert "triggers = {" in text
+        assert trigger in text
+        assert "force_new_deployment = true" in text
+
+    service_vars = (
+        REPO_ROOT / "deploy" / "terraform" / "modules" / "mcp-service" / "variables.tf"
+    ).read_text()
+    assert 'variable "service_connect_names"' in service_vars
+
+    for env in ("us-east-1", "ap-northeast-1"):
+        env_main = (
+            REPO_ROOT / "deploy" / "terraform" / "envs" / env / "main.tf"
+        ).read_text()
+        # cloudflared redeploys when any discovery name changes ...
+        assert "local.all_discovery_names" in env_main, env
+        # ... and only after the services it routes to exist.
+        assert "depends_on = [module.service, module.service_client]" in env_main, env
+        # Clients are ordered after the servers whose aliases they resolve.
+        assert "module.service[server_name].internal_discovery_names" in env_main, env
+
+
+# --- R27: example tfvars + placeholder validation ---------------------------
+
+
+def test_tfvars_placeholder_validation_present():
+    """R27: both envs reject any REPLACE placeholder in ``services.*`` at plan time."""
+    for env in ("us-east-1", "ap-northeast-1"):
+        text = (
+            REPO_ROOT / "deploy" / "terraform" / "envs" / env / "variables.tf"
+        ).read_text()
+        assert "alltrue(flatten([" in text, env
+        assert 'can(regex("REPLACE"' in text, env
+        assert "REPLACE placeholder" in text, env
+
+
+def test_tfvars_examples_match_the_live_region():
+    """R27: examples deploy Docker Hub images, the shared audience, hyphenated host."""
+    for env in ("us-east-1", "ap-northeast-1"):
+        text = (
+            REPO_ROOT
+            / "deploy"
+            / "terraform"
+            / "envs"
+            / env
+            / "terraform.tfvars.example"
+        ).read_text()
+        assert "emaxchou/tidb-mcp:" in text, env
+        assert "emaxchou/tidb-mcp-admin:" in text, env
+        assert "REPLACE-TAG" not in text, env
+        assert '"https://mcp.tidbkit.com"' in text, env
+        assert "gateway01-privatelink." in text, env
+
+
+# --- R32: Keycloak inventory and tfvars examples match the live setup --------
+
+
+def test_keycloak_doc_marks_unconfirmed_clients_and_admin_host():
+    """R32: unverified clients are marked "to create" and the live host is listed.
+
+    The inventory must not present the fixed public MCP clients as existing when
+    the reviewer could not confirm them, and it must list the non-regional
+    ``https://mcp-admin.tidbkit.com`` host that is configured live.
+    """
+    doc = (REPO_ROOT / "docs" / "keycloak-mcp-realm.md").read_text()
+    # (1) A maintainer TODO plus a "to create" marking for the unconfirmed clients.
+    assert "TODO (maintainer)" in doc
+    assert "Status: to create" in doc
+    # (2) The live non-regional admin host is included (redirect + post-logout
+    #     take the wildcard; the bare origin is used for CORS).
+    assert "https://mcp-admin.tidbkit.com/*" in doc
+    assert "`https://mcp-admin.tidbkit.com`" in doc
+
+
+def test_tfvars_examples_use_the_starter_user_prefix():
+    """R32: examples spell out TiDB Cloud Starter's ``<PREFIX>.mcp_meta`` user."""
+    for env in ("us-east-1", "ap-northeast-1"):
+        text = (
+            REPO_ROOT
+            / "deploy"
+            / "terraform"
+            / "envs"
+            / env
+            / "terraform.tfvars.example"
+        ).read_text()
+        assert '"<PREFIX>.mcp_meta"' in text, env
+        assert '= "mcp_meta"' not in text, env

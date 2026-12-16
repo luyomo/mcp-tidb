@@ -86,7 +86,10 @@ export function ConnectionsPage() {
     return ''
   }, [signinRedirect])
 
-  const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
 
   const load = useCallback(async () => {
     if (!token) return
@@ -386,7 +389,19 @@ export function ConnectionsPage() {
         <ApiKeyPanel token={token} onUnauthorized={onUnauthorized} />
       )}
 
-      {error && <div className="banner error">{error}</div>}
+      {error && (
+        <div className="banner error">
+          <span className="dot" />
+          <span className="text">{error}</span>
+          {needsSignIn && (
+            <span className="meta">
+              <button type="button" className="ghost" onClick={signInAgain}>
+                Sign in again
+              </button>
+            </span>
+          )}
+        </div>
+      )}
       {savedTest && (
         <div className={savedTest.result.ok ? 'banner' : 'banner error'}>
           <span className="dot" />

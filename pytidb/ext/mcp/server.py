@@ -662,8 +662,14 @@ async def unlock_route(request: Request) -> Response:
 
 
 async def unlock_status_route(request: Request) -> Response:
-    """Report which of the caller's credentials are currently unlocked in RAM."""
-    sub, failure = await _internal_identity(request)
+    """Report which of the caller's credentials are currently unlocked in RAM.
+
+    Read-only, so it needs a valid internal token and MFA but no freshness: the
+    admin SPA renews tokens silently (which never advances ``auth_time``), and
+    requiring freshness here made every status call fail 10 minutes after login
+    (R23).  Freshness stays on ``/unlock`` only.
+    """
+    sub, failure = await _internal_identity(request, require_freshness=False)
     if failure:
         return failure
     store = get_unlock_store()

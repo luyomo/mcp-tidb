@@ -161,75 +161,14 @@ resource "aws_vpc_security_group_egress_rule" "cloudflared_all" {
   cidr_ipv4         = "0.0.0.0/0"
 }
 
-# --- cloudflared: task + service -------------------------------------------
+# --- cloudflared: logs -----------------------------------------------------
+# The cloudflared task definition and ECS service live in the mcp-cloudflared
+# module, not here: the environment orders their redeploy after the MCP services
+# (`depends_on = [module.service]`), which would be a cycle inside this module
+# (the services already depend on it for the cluster and namespace). See R26.
 
 resource "aws_cloudwatch_log_group" "cloudflared" {
   name              = "/ecs/${local.prefix}/cloudflared"
   retention_in_days = var.log_retention_days
   tags              = local.tags
-}
-
-resource "aws_ecs_task_definition" "cloudflared" {
-  family                   = "${local.prefix}-cloudflared"
-  requires_compatibilities = ["FARGATE"]
-  network_mode             = "awsvpc"
-  cpu                      = "256"
-  memory                   = "512"
-  execution_role_arn       = aws_iam_role.cloudflared_exec.arn
-  task_role_arn            = aws_iam_role.cloudflared_task.arn
-
-  runtime_platform {
-    cpu_architecture        = "ARM64"
-    operating_system_family = "LINUX"
-  }
-
-  container_definitions = jsonencode([{
-    name      = "cloudflared"
-    image     = var.cloudflared_image
-    essential = true
-    # cloudflared reads TUNNEL_TOKEN from the environment; never on the command line.
-    command = ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"]
-    secrets = [{
-      name      = "TUNNEL_TOKEN"
-      valueFrom = aws_secretsmanager_secret.tunnel_token.arn
-    }]
-    logConfiguration = {
-      logDriver = "awslogs"
-      options = {
-        awslogs-group         = aws_cloudwatch_log_group.cloudflared.name
-        awslogs-region        = data.aws_region.current.region
-        awslogs-stream-prefix = "cloudflared"
-      }
-    }
-  }])
-
-  tags = local.tags
-}
-
-resource "aws_ecs_service" "cloudflared" {
-  name            = "cloudflared"
-  cluster         = aws_ecs_cluster.this.id
-  task_definition = aws_ecs_task_definition.cloudflared.arn
-  launch_type     = "FARGATE"
-  desired_count   = var.cloudflared_count
-
-  deployment_minimum_healthy_percent = 50
-  deployment_maximum_percent         = 200
-
-  network_configuration {
-    subnets          = var.private_subnet_ids
-    security_groups  = [aws_security_group.cloudflared.id]
-    assign_public_ip = false
-  }
-
-  # Client only: resolves the MCP services' Service Connect names.
-  service_connect_configuration {
-    enabled   = true
-    namespace = aws_service_discovery_http_namespace.this.arn
-  }
-
-  # The token secret must hold a value before the first task starts.
-  depends_on = [aws_secretsmanager_secret_version.tunnel_token]
-
-  tags = local.tags
 }

@@ -49,6 +49,7 @@ function formatDuration(seconds: number): string {
 export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
   const [keys, setKeys] = useState<KeyInfo[]>([])
   const [available, setAvailable] = useState(true)
+  const [unavailableReason, setUnavailableReason] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -58,7 +59,10 @@ export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
   const [showPass, setShowPass] = useState(false)
   const [ttl, setTtl] = useState<TtlValue>('3600')
 
-  const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -67,6 +71,7 @@ export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
       const result = await api.listKeys(token)
       setKeys(result.keys)
       setAvailable(result.unlock_available)
+      setUnavailableReason(result.unlock_message ?? null)
       setSelected((prev) => {
         const ids = new Set(result.keys.map((key) => key.user_id))
         return new Set([...prev].filter((id) => ids.has(id)))
@@ -179,8 +184,10 @@ export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
         <div className="warning">
           <AlertTriangle width={16} height={16} className="warn-icon" />
           <span>
-            The MCP server could not be reached, so the unlock state below may be
-            stale. Keys are still listed.
+            {unavailableReason
+              ? `${unavailableReason} The unlock state below may be stale.`
+              : 'The MCP server could not be reached, so the unlock state below may be stale.'}{' '}
+            Keys are still listed.
           </span>
         </div>
       )}
@@ -190,7 +197,16 @@ export function UnlockPanel({ token, onUnauthorized, reauthenticate }: Props) {
         expires or the service restarts.
       </p>
 
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error">
+          {error}
+          {needsSignIn && (
+            <button type="button" className="ghost" onClick={signInAgain}>
+              Sign in again
+            </button>
+          )}
+        </p>
+      )}
 
       {notice && (
         <div className={notice.ok ? 'banner' : 'banner error'}>

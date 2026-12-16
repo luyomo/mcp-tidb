@@ -1,5 +1,9 @@
 # Copy to terraform.tfvars and fill in. No secret values here: secrets are
 # referenced by ARN and their values live only in Secrets Manager.
+#
+# Every "REPLACE" below is a placeholder: `terraform plan` fails validation
+# until you replace them all (a placeholder image tag once took us-east-1 MCP
+# down for ~6 min with CannotPullContainerError).
 
 # Dedicated VPC created by this stack (public subnets + NAT, private subnets for ECS).
 vpc_cidr           = "10.60.0.0/16" # must not overlap any VPC you may peer with
@@ -11,8 +15,12 @@ cloudflare_account_id = "REPLACE"
 # cloudflare_api_token_secret_id = "terraform/cloudflare-api-token"
 cloudflare_zone_id    = "REPLACE" # tidbkit.com
 
+# TiDB Cloud private endpoint service for this region's meta DB. The Starter
+# endpoint service may be offered in a single AZ; list that AZ in
+# endpoint_only_azs so the interface endpoint can be created (see R28).
 meta_db_endpoint_service_name = "com.amazonaws.vpce.ap-northeast-1.vpce-svc-REPLACE"
 meta_db_private_dns_enabled   = true
+# endpoint_only_azs = ["ap-northeast-1d"] # only when the service is not in every AZ
 
 services = {
   # -> mcp-ap-northeast-1.tidbkit.com; the legacy hostname stays routed until
@@ -21,13 +29,15 @@ services = {
   # URL for it too (see docs/keycloak-mcp-realm.md §3.4). Do not serve it with
   # mismatched oauth-protected-resource metadata.
   tidb-mcp = {
-    image            = "729581434105.dkr.ecr.ap-northeast-1.amazonaws.com/yomo-mcp-server:REPLACE-TAG"
-    hostname_prefix  = "mcp"
-    extra_hostnames  = ["tidb-mcp-ap-northeast-1.tidbkit.com"]
-    stateful         = true
-    internal_port    = 8081
+    # Docker Hub (default). ECR alternative:
+    # 729581434105.dkr.ecr.ap-northeast-1.amazonaws.com/yomo-mcp-server:<tag>
+    image           = "emaxchou/tidb-mcp:v0.0.2"
+    hostname_prefix = "mcp"
+    extra_hostnames = ["tidb-mcp-ap-northeast-1.tidbkit.com"]
+    stateful        = true
+    internal_port   = 8081
     internal_clients = ["mcp-admin"]
-    meta_db_client   = true
+    meta_db_client  = true
 
     environment = {
       YOMO_MCP_REGION          = "ap-northeast-1"
@@ -37,11 +47,14 @@ services = {
       YOMO_MCP_UNLOCK_AUDIENCE = "tidb-mcp-unlock"
       YOMO_MCP_UNLOCK_MFA_AMR = "otp"
       YOMO_MCP_UNLOCK_MAX_AUTH_AGE = "600"
-      YOMO_MCP_AUDIENCE        = "https://mcp-ap-northeast-1.tidbkit.com"
+      # Shared across every region (see docs/keycloak-mcp-realm.md).
+      YOMO_MCP_AUDIENCE        = "https://mcp.tidbkit.com"
       # TiDB Cloud private hostname from the console (NOT the vpce-* name).
-      TIDB_HOST                = "gateway01.privatelink.ap-northeast-1.prod.aws.tidbcloud.com"
+      # Starter uses a hyphen: gateway01-privatelink.<region>...
+      TIDB_HOST                = "gateway01-privatelink.ap-northeast-1.prod.aws.tidbcloud.com"
       TIDB_PORT                = "4000"
-      TIDB_USERNAME            = "mcp_meta"
+      # TiDB Cloud Starter user names need the cluster prefix, e.g. "12abcd.mcp_meta".
+      TIDB_USERNAME            = "<PREFIX>.mcp_meta"
       YOMO_MCP_META_DATABASE   = "yomo_mcp_meta"
       ACTIVE_SERVER_KEY_VERSION = "1"
     }
@@ -53,7 +66,9 @@ services = {
   }
 
   mcp-admin = {
-    image           = "729581434105.dkr.ecr.ap-northeast-1.amazonaws.com/yomo-mcp-admin:REPLACE-TAG"
+    # Docker Hub (default). ECR alternative:
+    # 729581434105.dkr.ecr.ap-northeast-1.amazonaws.com/yomo-mcp-admin:<tag>
+    image           = "emaxchou/tidb-mcp-admin:v0.0.1"
     container_port  = 8000
     public          = true
     hostname_prefix = "mcp-admin"
@@ -73,8 +88,11 @@ services = {
       MCP_ADMIN_MFA_AMR         = "otp"
       MCP_ADMIN_UNLOCK_MAX_AUTH_AGE = "600"
       MCP_ADMIN_CORS_ORIGINS    = ""
+      # The admin reaches the same regional meta DB, so it needs TIDB_HOST too.
+      TIDB_HOST                 = "gateway01-privatelink.ap-northeast-1.prod.aws.tidbcloud.com"
       TIDB_PORT                 = "4000"
-      TIDB_USERNAME             = "mcp_meta"
+      # TiDB Cloud Starter user names need the cluster prefix, e.g. "12abcd.mcp_meta".
+      TIDB_USERNAME             = "<PREFIX>.mcp_meta"
       YOMO_MCP_META_DATABASE    = "yomo_mcp_meta"
       ACTIVE_SERVER_KEY_VERSION = "1"
     }

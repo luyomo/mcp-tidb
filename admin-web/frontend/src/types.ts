@@ -116,6 +116,8 @@ export interface KeyInfo {
 export interface KeysResult {
   /** False when the MCP server (unlock state) could not be reached. */
   unlock_available: boolean
+  /** Why the unlock state is unavailable: auth rejection or unreachable (R24). */
+  unlock_message?: string | null
   keys: KeyInfo[]
 }
 

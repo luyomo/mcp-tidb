@@ -31,18 +31,6 @@ variable "routes" {
   }))
 }
 
-variable "cloudflared_image" {
-  description = "Pin a real version, not :latest"
-  type        = string
-  default     = "cloudflare/cloudflared:2026.12.0"
-}
-
-variable "cloudflared_count" {
-  description = "Number of cloudflared connectors (stateless, 2 for availability)"
-  type        = number
-  default     = 2
-}
-
 variable "kms_key_arn" {
   description = "Optional customer-managed KMS key for the tunnel token secret"
   type        = string

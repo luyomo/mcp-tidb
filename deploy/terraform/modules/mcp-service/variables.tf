@@ -90,6 +90,12 @@ variable "health_check_command" {
   default     = null
 }
 
+variable "service_connect_names" {
+  description = "Service Connect discovery names (\"name:port\") this service must resolve. This service is redeployed whenever the set changes because a running task keeps the endpoints it saw when it started (R26)."
+  type        = list(string)
+  default     = []
+}
+
 variable "kms_key_arn" {
   description = "Customer-managed KMS key used by the secrets, if any"
   type        = string

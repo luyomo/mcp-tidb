@@ -66,7 +66,10 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
     Record<number, { ok: boolean; message: string }>
   >({})
 
-  const handleError = useApiErrorHandler(onUnauthorized, setError)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -117,7 +120,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
       setPassMismatch(!ok)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
+        handleError(err)
         return
       }
       // On any other error leave it to Save, which re-checks the passphrase.
@@ -208,7 +211,7 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
       }))
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
+        handleError(err)
         return
       }
       setRowTests((prev) => ({
@@ -299,7 +302,16 @@ export function PassphrasePanel({ token, onUnauthorized }: Props) {
         </div>
       </div>
 
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error">
+          {error}
+          {needsSignIn && (
+            <button type="button" className="ghost" onClick={signInAgain}>
+              Sign in again
+            </button>
+          )}
+        </p>
+      )}
 
       {notice && (
         <div className={notice.ok ? 'banner' : 'banner error'}>

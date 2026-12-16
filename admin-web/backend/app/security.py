@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jwt.exceptions import InvalidAudienceError
 
 from .config import Settings
 
@@ -21,6 +22,11 @@ _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 MFA_REQUIRED_CODE = "mfa_required"
 AUTH_TOO_OLD_CODE = "auth_too_old"
 
+#: Machine-readable 401 codes (R25).  The SPA uses ``invalid_audience`` to stop
+#: a login redirect loop and point the operator at the Keycloak audience mapper.
+INVALID_TOKEN_CODE = "invalid_token"
+INVALID_AUDIENCE_CODE = "invalid_audience"
+
 
 def get_claims(
     request: Request,
@@ -30,16 +36,29 @@ def get_claims(
     if credentials is None:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
+            detail={"code": INVALID_TOKEN_CODE, "message": "Missing bearer token"},
             headers=_UNAUTHORIZED,
         )
     try:
         return request.app.state.verifier.verify(credentials.credentials)
+    except InvalidAudienceError:
+        # ``aud`` does not contain the configured MCP_ADMIN_AUDIENCE.  This is a
+        # permanent misconfiguration (e.g. the Keycloak client is missing the
+        # ``tidb-mcp-unlock`` audience mapper), so the SPA must stop retrying.
+        log.warning("Rejected token (cause=InvalidAudienceError)")
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": INVALID_AUDIENCE_CODE,
+                "message": "Token audience does not match this service",
+            },
+            headers=_UNAUTHORIZED,
+        )
     except Exception as exc:
         log.warning("Rejected token (cause=%s)", type(exc).__name__)
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
+            detail={"code": INVALID_TOKEN_CODE, "message": "Invalid or expired token"},
             headers=_UNAUTHORIZED,
         )
 
@@ -50,7 +69,7 @@ def subject_from_claims(claims: dict[str, Any]) -> str:
     if not subject:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            detail="Token has no 'sub' claim",
+            detail={"code": INVALID_TOKEN_CODE, "message": "Token has no 'sub' claim"},
             headers=_UNAUTHORIZED,
         )
     return str(subject)
@@ -72,7 +91,7 @@ def get_bearer_token(
     if credentials is None:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
+            detail={"code": INVALID_TOKEN_CODE, "message": "Missing bearer token"},
             headers=_UNAUTHORIZED,
         )
     return credentials.credentials

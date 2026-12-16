@@ -51,6 +51,12 @@ variable "meta_db_endpoint_service_name" {
   default     = null
 }
 
+variable "endpoint_only_azs" {
+  description = "Extra AZs with an endpoint-only subnet for the meta DB endpoint (e.g. when the TiDB service is only offered in us-east-1d)"
+  type        = list(string)
+  default     = []
+}
+
 variable "meta_db_private_dns_enabled" {
   description = "Enable private DNS for the TiDB Cloud interface endpoint"
   type        = bool
@@ -93,6 +99,19 @@ variable "services" {
   validation {
     condition     = contains(keys(var.services), "tidb-mcp") && var.services["tidb-mcp"].desired_count == 1
     error_message = "The regional tidb-mcp service must run exactly one task because unlock state is process-local."
+  }
+
+  # R27: a placeholder image tag once deployed and caused a CannotPullContainerError
+  # outage, so refuse to plan while any REPLACE placeholder remains.
+  validation {
+    condition = alltrue(flatten([
+      for name, s in var.services : concat(
+        [!can(regex("REPLACE", s.image))],
+        [for v in values(s.environment) : !can(regex("REPLACE", v))],
+        [for v in values(s.secrets) : !can(regex("REPLACE", v))],
+      )
+    ]))
+    error_message = "No REPLACE placeholder may remain in services.*.image, services.*.environment or services.*.secrets; replace every placeholder before planning (a placeholder image tag took us-east-1 MCP down with CannotPullContainerError)."
   }
 }
 

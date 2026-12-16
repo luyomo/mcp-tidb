@@ -14,3 +14,10 @@ output "task_role_arn" {
 output "execution_role_arn" {
   value = aws_iam_role.exec.arn
 }
+
+output "internal_discovery_names" {
+  description = "This service's private Service Connect discovery name (\"name-suffix:port\"); empty when it has no internal listener. Clients reference it so they are ordered after their server (R26)."
+  value = var.internal_port == null ? [] : [
+    "${var.name}${var.internal_discovery_suffix}:${var.internal_port}"
+  ]
+}

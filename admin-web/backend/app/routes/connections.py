@@ -212,15 +212,35 @@ def _probe(
 
 def _aggregate_unlock_status(
     service: AdminService, token: str
-) -> tuple[bool, set[int], int | None]:
-    """Read unlock state from this region's sole MCP server."""
+) -> tuple[bool, set[int], int | None, str | None]:
+    """Read unlock state from this region's sole MCP server.
+
+    Returns ``(available, unlocked, expires_in, message)``.  An auth rejection
+    (the MCP server answered but refused, e.g. 401/403 - a stale ``auth_time``
+    or a missing audience) is distinguished from an unreachable server so the
+    UI can show the real reason instead of a generic outage (R24).
+    """
     try:
         data = _proxy_mcp(service, token, "/unlock-status", method="GET")
+    except urllib.error.HTTPError as exc:
+        reason = _http_error_detail(exc)
+        log.warning(
+            "MCP /unlock-status refused the request (status=%s): %s", exc.code, reason
+        )
+        return (
+            False,
+            set(),
+            None,
+            f"The MCP server refused the request ({exc.code}): {reason}",
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        log.warning("MCP /unlock-status unreachable: %s", exc)
+        return False, set(), None, "Could not reach this region's MCP server"
     except Exception:  # noqa: BLE001 - status is best-effort
-        return False, set(), None
+        return False, set(), None, "Could not reach this region's MCP server"
     unlocked = {int(item) for item in data.get("unlocked", [])}
     expires_in = data.get("expires_in")
-    return True, unlocked, int(expires_in) if expires_in is not None else None
+    return True, unlocked, int(expires_in) if expires_in is not None else None, None
 
 
 def _upstream_http_exception(exc: urllib.error.HTTPError) -> HTTPException:
@@ -303,10 +323,10 @@ def unlock_status(
     service: AdminService = Depends(get_service),
 ) -> UnlockStatusOut:
     """Report this region's MCP unlock state for the caller."""
-    available, unlocked, expires_in = _aggregate_unlock_status(service, token)
+    available, unlocked, expires_in, message = _aggregate_unlock_status(service, token)
     if not available:
         return UnlockStatusOut(
-            available=False, message="Could not reach any MCP server"
+            available=False, message=message or "Could not reach any MCP server"
         )
     return UnlockStatusOut(
         available=True, unlocked=sorted(unlocked), expires_in=expires_in
@@ -384,9 +404,10 @@ def list_keys(
     cleared by a passphrase reset (``has_secret`` = ``False``).
     """
     keys = service.list_keys(sub, include_pending=include_pending)
-    available, unlocked, _ = _aggregate_unlock_status(service, token)
+    available, unlocked, _, message = _aggregate_unlock_status(service, token)
     return KeysOut(
         unlock_available=available,
+        unlock_message=message,
         keys=[{**key, "unlocked": int(key["user_id"]) in unlocked} for key in keys],
     )
 

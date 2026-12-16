@@ -37,6 +37,12 @@ variable "meta_db_private_dns_enabled" {
   default     = true
 }
 
+variable "endpoint_only_azs" {
+  description = "Extra AZs that get a small subnet used only for the meta DB endpoint (no ECS tasks, no routes). Needed when the TiDB endpoint service is not offered in any of the VPC's AZs."
+  type        = list(string)
+  default     = []
+}
+
 variable "meta_db_client_security_group_ids" {
   description = "Optional security groups allowed to reach the meta DB endpoint on TCP 4000"
   type        = list(string)

@@ -16,6 +16,7 @@ import {
   type AgUiInterrupt,
 } from '@assistant-ui/react-ag-ui'
 import { api, ApiError } from '../api/client'
+import { guardUnauthorized, useApiErrorHandler, useSignInAgain } from '../auth/mfa'
 import { deriveKUser } from '../crypto/kdf'
 import { SecretInput } from './SecretInput'
 import { Eye, EyeOff, Key, MessageCircle, X } from './icons'
@@ -34,18 +35,27 @@ const PASSPHRASE_REASON = 'passphrase_required'
  * The runtime protocol carries no auth, so the token rides as a header. We
  * override `requestInit` (the documented seam) instead of the static `headers`
  * config, so a silently-renewed token is picked up on the next run without
- * rebuilding the agent. A 401 on the stream triggers the same re-auth path as
- * the REST calls.
+ * rebuilding the agent. A 401 on the stream is reported to `onUnauthorized` —
+ * which applies the R25/R30 redirect guard, not a bare redirect — so the stream
+ * does not start a login loop either.
  */
 class AuthedHttpAgent extends HttpAgent {
   private readonly getToken: () => string
 
-  constructor(url: string, getToken: () => string, onUnauthorized: () => void) {
+  constructor(
+    url: string,
+    getToken: () => string,
+    onUnauthorized: (err: unknown) => void,
+  ) {
     super({
       url,
       fetch: (input, init) =>
         fetch(input, init).then((response) => {
-          if (response.status === 401) onUnauthorized()
+          if (response.status === 401) {
+            onUnauthorized(
+              new ApiError(response.status, response.statusText || 'Unauthorized'),
+            )
+          }
           return response
         }),
     })
@@ -139,6 +149,10 @@ function UnlockPrompt({
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const { handleError, needsSignIn, signInAgain } = useApiErrorHandler(
+    onUnauthorized,
+    setError,
+  )
 
   const metadata = (interrupt.metadata ?? {}) as Record<string, unknown>
   const userIds = Array.isArray(metadata.user_ids)
@@ -163,11 +177,7 @@ function UnlockPrompt({
         { interruptId: interrupt.id, status: 'resolved', payload: result },
       ])
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized()
-      } else {
-        setError(err instanceof Error ? err.message : String(err))
-      }
+      handleError(err)
       setPhase('')
       setBusy(false)
     }
@@ -247,7 +257,16 @@ function UnlockPrompt({
             never sent to the assistant.
           </p>
 
-          {error && <p className="error small">{error}</p>}
+          {error && (
+            <p className="error small">
+              {error}
+              {needsSignIn && (
+                <button type="button" className="ghost" onClick={signInAgain}>
+                  Sign in again
+                </button>
+              )}
+            </p>
+          )}
         </div>
 
         <div className="modal-foot">
@@ -279,6 +298,8 @@ function UnlockPrompt({
 export function ChatPanel({ token, onUnauthorized }: Props) {
   const tokenRef = useRef(token)
   const unauthorizedRef = useRef(onUnauthorized)
+  const signInAgain = useSignInAgain()
+  const [reauthError, setReauthError] = useState<string | null>(null)
 
   useEffect(() => {
     tokenRef.current = token
@@ -293,7 +314,13 @@ export function ChatPanel({ token, onUnauthorized }: Props) {
       new AuthedHttpAgent(
         '/api/agui/chat',
         () => tokenRef.current,
-        () => unauthorizedRef.current(),
+        // Route the stream 401 through the R25/R30 guard: redirect once, then
+        // show the persistent-rejection hint with a "sign in again" action
+        // instead of bouncing the tab through Keycloak on every run.
+        (err) => {
+          const message = guardUnauthorized(err, unauthorizedRef.current)
+          if (message) setReauthError(message)
+        },
       ),
     [],
   )
@@ -313,6 +340,17 @@ export function ChatPanel({ token, onUnauthorized }: Props) {
           </div>
           <span className="pill">Read-only</span>
         </div>
+        {reauthError && (
+          <div className="banner error">
+            <span className="dot" />
+            <span className="text">{reauthError}</span>
+            <span className="meta">
+              <button type="button" className="ghost" onClick={signInAgain}>
+                Sign in again
+              </button>
+            </span>
+          </div>
+        )}
         <ThreadPrimitive.Root className="chat-root">
           <ThreadPrimitive.Viewport className="chat-viewport">
             <AuiIf condition={(s) => s.thread.isEmpty}>

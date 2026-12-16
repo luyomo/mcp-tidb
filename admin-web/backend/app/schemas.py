@@ -187,6 +187,9 @@ class KeysOut(BaseModel):
     """The caller's keys plus whether the MCP unlock state could be read."""
 
     unlock_available: bool
+    #: Why the unlock state is unavailable (R24): an auth rejection or an
+    #: unreachable server.  ``None`` when the state was read successfully.
+    unlock_message: str | None = None
     keys: list[KeyOut] = Field(default_factory=list)
 
 

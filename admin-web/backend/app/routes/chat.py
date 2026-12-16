@@ -38,9 +38,14 @@ def agui_chat(
 
     def unlock_status() -> dict:
         """Best-effort unlock state; mirrors ``GET /api/keys`` semantics."""
-        available, unlocked, expires_in = _aggregate_unlock_status(service, token)
+        available, unlocked, expires_in, message = _aggregate_unlock_status(
+            service, token
+        )
         if not available:
-            return {"available": False, "message": "Could not reach any MCP server"}
+            return {
+                "available": False,
+                "message": message or "Could not reach any MCP server",
+            }
         return {
             "available": True,
             "unlocked": sorted(unlocked),

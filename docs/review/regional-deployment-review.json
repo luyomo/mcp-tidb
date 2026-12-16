@@ -8,13 +8,13 @@
     "scope": "uncommitted working tree on main (git diff HEAD + untracked deploy/, admin-web/Dockerfile, .dockerignore)",
     "reviewed_at": "2026-12-15",
     "reviewer": "Claude Code",
-    "verdict": "approved_with_followups"
+    "verdict": "approved"
   },
   "summary": {
     "counts": {
-      "high": 4,
-      "medium": 8,
-      "low": 5
+      "high": 7,
+      "medium": 15,
+      "low": 10
     },
     "spec_compliance": {
       "M1 two listeners": "done (see R02, R08)",
@@ -35,10 +35,8 @@
     }
   },
   "instructions_for_implementer": [
-    "Round 3: only R21 is open (docs/script change in docs/keycloak-mcp-realm.md and the README rollout order). R11 awaits the maintainer.",
-    "After fixing set status to fixed and write resolution; leave review_2/review_3 untouched.",
-    "Keep this file valid JSON; append results to implementer_report.round_3.",
-    "Do not commit secrets, terraform.tfvars, or .env files."
+    "Round 6: no code changes requested. Do not add moved blocks (maintainer decision on R33).",
+    "Commit only when the maintainer asks. Do not commit secrets, terraform.tfvars, plan files or .env files. Do not push."
   ],
   "implementer_report": {
     "implemented_at": "2026-12-15",
@@ -104,62 +102,119 @@
       "not_verifiable_here": [
         "docker compose up and the ECS container exit-code-0 run, plus the live-realm check that a dynamically registered client's token carries the regional aud, still need a real environment; the code paths and docs are in place and unit-tested."
       ]
+    },
+    "round_4": {
+      "implemented_at": "2026-12-15",
+      "summary": "Fixed the six open round-4 findings in the requested order (R23, R25, R24, R26, R27, R21). The reviewer's R22 (pytidb/utils.py TLS host pattern) and R28 (mcp-network endpoint-only AZs) working-tree changes are kept and included. Every finding has a new test; terraform fmt -check -recursive and validate pass for both envs.",
+      "findings_fixed": [
+        "R23",
+        "R25",
+        "R24",
+        "R26",
+        "R27",
+        "R21"
+      ],
+      "files_changed": [
+        "pytidb/ext/mcp/server.py (R23: unlock_status_route calls _internal_identity(request, require_freshness=False))",
+        "admin-web/backend/app/security.py (R25: structured 401 codes invalid_audience / invalid_token; InvalidAudienceError handled)",
+        "admin-web/frontend/src/api/client.ts (R25: sessionStorage unauthorized-redirect guard, cleared on success/204)",
+        "admin-web/frontend/src/auth/mfa.ts (R25: redirect at most once, then show the audience hint)",
+        "admin-web/backend/app/routes/connections.py (R24: _aggregate_unlock_status returns (available, unlocked, expires_in, message); HTTPError -> reason at WARNING)",
+        "admin-web/backend/app/routes/chat.py (R24: forwards unlock_message)",
+        "admin-web/backend/app/schemas.py (R24: KeysOut.unlock_message)",
+        "admin-web/frontend/src/types.ts (R24: KeysResult.unlock_message)",
+        "admin-web/frontend/src/components/UnlockPanel.tsx (R24: unavailableReason banner)",
+        "admin-web/frontend/src/pages/UnlockApprovalPage.tsx (R24: unavailableReason banner)",
+        "deploy/terraform/modules/mcp-region/main.tf + variables.tf (R26: service_connect_names trigger + variable)",
+        "deploy/terraform/modules/mcp-service/main.tf + variables.tf (R26: service_connect_names trigger + variable)",
+        "deploy/terraform/envs/us-east-1/main.tf, deploy/terraform/envs/ap-northeast-1/main.tf (R26: pass service_connect_names)",
+        "deploy/terraform/envs/us-east-1/variables.tf, deploy/terraform/envs/ap-northeast-1/variables.tf (R27: REPLACE placeholder validation)",
+        "deploy/terraform/envs/us-east-1/terraform.tfvars.example, deploy/terraform/envs/ap-northeast-1/terraform.tfvars.example (R27: Docker Hub images, shared audience, hyphenated TIDB_HOST on both services, endpoint_only_azs hint)",
+        "docs/keycloak-mcp-realm.md (R21: shared audience, fixed public clients, DCR disabled, admin-only unlock mapper, bare Web origins)",
+        "deploy/terraform/README.md (R26: discovery freeze note + manual fallback)",
+        "tests/test_regional_deployment.py (round-4 tests for R21/R23/R24/R25/R26/R27)"
+      ],
+      "tests": {
+        "command": "PYTHONPATH=$(pwd) uv run python -m pytest tests/test_regional_deployment.py -q -rfE",
+        "result": "56 passed in 1.85s",
+        "notes": "Added 11 tests (R21 doc design; R23 /unlock-status freshness+MFA; R24 HTTPError-vs-unreachable; R25 backend 401 codes + SPA guard; R26 terraform trigger wiring; R27 placeholder validation + example tfvars). All pass in isolation without a live TiDB or AWS."
+      },
+      "terraform_validate": {
+        "command": "terraform -chdir=deploy/terraform/envs/<env> fmt -check -recursive && terraform -chdir=deploy/terraform/envs/<env> init -backend=false -input=false && terraform -chdir=deploy/terraform/envs/<env> validate",
+        "us-east-1": "fmt clean; Success! The configuration is valid.",
+        "ap-northeast-1": "fmt clean; Success! The configuration is valid."
+      },
+      "reviewer_changes_kept": [
+        "R22 (pytidb/utils.py TIDB_SERVERLESS_HOST_PATTERN hyphen/dot)",
+        "R28 (deploy/terraform/modules/mcp-network endpoint_only_azs + service AZ filtering)"
+      ],
+      "not_verifiable_here": [
+        "R25 login-loop behaviour in a browser (needs a live realm without the tidb-mcp-unlock mapper)",
+        "R26 'add a service and apply once' acceptance (needs a real terraform apply in ECS)",
+        "R21 live-realm state (only the doc and tests changed; the live Keycloak realm was not touched, as instructed)"
+      ]
+    },
+    "round_5": {
+      "implemented_at": "2026-12-15",
+      "branch": "feat/regional-deployment",
+      "summary": "Fixed the four open round-5 findings in the requested order (R26, R30, R31, R32). R26 needed a real ordering fix, so cloudflared's task definition + ECS service were extracted into a new mcp-cloudflared module, force_new_deployment = true was paired with the Service Connect trigger in both service modules, and the env-level services were split into a servers block and a clients block so clients depend on the servers they discover; the terraform graph evidence is below. R22 and R28 were left in place. Every open finding now has a test; the full tests/test_regional_deployment.py passes.",
+      "findings_fixed": [
+        "R26",
+        "R30",
+        "R31",
+        "R32"
+      ],
+      "files_changed": [
+        "deploy/terraform/modules/mcp-cloudflared/main.tf, variables.tf, outputs.tf (R26: NEW module holding cloudflared's task definition + ECS service; force_new_deployment = true paired with triggers.service_connect_names)",
+        "deploy/terraform/modules/mcp-service/main.tf, outputs.tf (R26: force_new_deployment = true; new output internal_discovery_names = var.internal_port == null ? [] : [\"${var.name}${var.internal_discovery_suffix}:${var.internal_port}\"])",
+        "deploy/terraform/modules/mcp-region/main.tf, variables.tf, outputs.tf (R26: cloudflared ECS resources + service_connect_names variable removed; cloudflared_* outputs added; tunnel_token_secret_arn now uses .secret_arn)",
+        "deploy/terraform/envs/us-east-1/main.tf (R26: module \"service\" = local.service_servers and module \"service_client\" = local.service_clients; clients' service_connect_names reference module.service[server].internal_discovery_names; module \"cloudflared\" depends_on = [module.service, module.service_client]; merged local.service_security_group_ids)",
+        "deploy/terraform/envs/ap-northeast-1/main.tf (R26: same structure as us-east-1)",
+        "deploy/terraform/README.md (R26: force_new_deployment + triggers pairing, the ordering/depends_on chain, the first-apply redeploy caveat, manual force-new-deployment fallback)",
+        "admin-web/frontend/src/auth/mfa.ts (R30: useSignInAgain, guardUnauthorized, useApiErrorHandler returns { handleError, needsSignIn, signInAgain })",
+        "admin-web/frontend/src/components/ChatPanel.tsx (R30: AuthedHttpAgent 401 callback -> guardUnauthorized; reauthError banner + 'Sign in again'; UnlockPrompt uses the hook)",
+        "admin-web/frontend/src/components/PassphrasePanel.tsx (R30: both 401 catches call handleError; 'Sign in again' when needsSignIn)",
+        "admin-web/frontend/src/pages/ConnectionsPage.tsx, pages/UnlockApprovalPage.tsx, components/UnlockPanel.tsx, components/ApiKeyPanel.tsx, components/UserPanel.tsx (R30: destructure { handleError, needsSignIn, signInAgain }; 'Sign in again' action on 401)",
+        "docs/keycloak-mcp-realm.md (R32: maintainer TODO + 'to create' status for tidb-mcp/tidb-mcp-trae; mcp-admin-web redirect/post-logout + web-origin rows add mcp-admin.tidbkit.com)",
+        "deploy/terraform/envs/us-east-1/terraform.tfvars.example, deploy/terraform/envs/ap-northeast-1/terraform.tfvars.example (R32: TIDB_USERNAME = \"<PREFIX>.mcp_meta\" with a Starter-prefix comment)",
+        "tests/test_regional_deployment.py (round-5 tests: test_spa_offers_sign_in_again_and_routes_panel_401s, test_keycloak_doc_marks_unconfirmed_clients_and_admin_host, test_tfvars_examples_use_the_starter_user_prefix, plus the existing test_service_connect_redeploy_trigger_present re-verified)"
+      ],
+      "tests": {
+        "command": "PYTHONPATH=$(pwd) uv run python -m pytest tests/test_regional_deployment.py -q",
+        "result": "59 passed in 1.66s",
+        "notes": "Adds R30/R32 tests to the round-4 set (56 -> 59). All pass in isolation without a live TiDB or AWS."
+      },
+      "lint": {
+        "ruff_check": "uv run ruff check -> All checks passed!",
+        "ruff_format": "uv run ruff format --check pytidb tests admin-web/backend -> 76 files already formatted",
+        "tsc": "npx tsc -b (admin-web/frontend) -> clean",
+        "oxlint": "npm run lint (admin-web/frontend) -> 0 errors (only pre-existing react(set-state-in-effect) warnings)"
+      },
+      "terraform_fmt_validate": {
+        "command": "terraform -chdir=deploy/terraform/envs/<env> fmt -check -recursive && terraform -chdir=deploy/terraform/envs/<env> init -backend=false -input=false && terraform -chdir=deploy/terraform/envs/<env> validate",
+        "us-east-1": "fmt clean; Success! The configuration is valid.",
+        "ap-northeast-1": "fmt clean; Success! The configuration is valid."
+      },
+      "r26_ordering_evidence": {
+        "command": "terraform -chdir=deploy/terraform/envs/us-east-1 graph",
+        "graph_edges": [
+          "\"module.service_client.aws_ecs_service.this\" -> \"module.service.aws_ecs_service.this\" (client ECS service ordered after the server ECS service it discovers)",
+          "\"module.service_client.aws_ecs_service.this\" -> \"module.service.aws_iam_role_policy.exec_secrets\""
+        ],
+        "note": "Confirms the client/server split plus module \"cloudflared\".depends_on = [module.service, module.service_client] give the required ordering, and force_new_deployment = true (not an unset variable) makes the trigger actually start new tasks."
+      },
+      "reviewer_changes_kept": [
+        "R22 (pytidb/utils.py TIDB_SERVERLESS_HOST_PATTERN hyphen/dot)",
+        "R28 (deploy/terraform/modules/mcp-network endpoint_only_azs + service AZ filtering)"
+      ],
+      "not_verifiable_here": [
+        "R26 end-to-end 'add a service, apply once' (needs a real terraform apply on ECS; only graph/validate evidence is available here)",
+        "R30 browser round-trip after the mapper is fixed (needs a live Keycloak realm)",
+        "R32 live-realm client list (only the doc/tfvars/tests changed; the maintainer must confirm the clients marked 'to create'). The live Keycloak realm and AWS resources were not modified, and nothing was committed or pushed, as instructed."
+      ]
     }
   },
   "findings": [
-    {
-      "id": "R11",
-      "severity": "medium",
-      "category": "scope",
-      "area": "all",
-      "title": "An unrelated API-keys feature is mixed into the regional change",
-      "file": "pytidb/ext/mcp/store.py",
-      "line": 836,
-      "also_in": [
-        "pytidb/ext/mcp/crypto.py",
-        "docs/ddl/yomo_mcp_meta.sql (api_keys)",
-        "admin-web/backend/app/routes/api_keys.py",
-        "admin-web/frontend/src/components/ApiKeyPanel.tsx"
-      ],
-      "problem": "The api_keys table, the AAD scheme, the routes, the UI and the rotation and passphrase-change handling are not part of the spec. Bundled with this change, review and rollback get harder, and the new DDL ships with the regional migration.",
-      "failure_scenario": "Rolling back the regional change also removes API keys (or the reverse).",
-      "fix": "Split it into its own commit or PR with its own tests and spec section. Keep this change limited to the spec.",
-      "acceptance": "The git history has separate commits: regional deployment and API keys.",
-      "status": "needs_discussion",
-      "resolution": "The api_keys table/routes/UI/crypto are still present and working and were not removed; splitting them into a separate commit or PR is a repository-process decision for the maintainer (and would change git history), so this is left as needs_discussion rather than an autonomous code change.",
-      "verdict": "CONFIRMED",
-      "pre_existing": false,
-      "spec_ref": null,
-      "review_2": {
-        "verdict": "needs_discussion",
-        "note": "Agreed this is the maintainer's decision. Reviewer recommendation: commit API keys as a separate commit before or after the regional commit; no history rewrite is needed because nothing is committed yet."
-      },
-      "review_3": {
-        "verdict": "needs_discussion",
-        "note": "Unchanged; maintainer decision. Recommend committing API keys as a separate commit."
-      }
-    },
-    {
-      "id": "R21",
-      "severity": "medium",
-      "category": "rollout",
-      "area": "keycloak",
-      "verdict": "CONFIRMED",
-      "title": "Keycloak audience change does not migrate existing clients or the legacy audience",
-      "file": "docs/keycloak-mcp-realm.md",
-      "line": 472,
-      "also_in": [
-        "deploy/terraform/envs/us-east-1/terraform.tfvars (live: YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com)"
-      ],
-      "spec_ref": "K1, §6 Migration",
-      "problem": "(1) Realm default-default client scopes apply only to clients created afterwards. The four existing dynamically registered clients (including the current Claude Code / Trae registrations) will not get mcp-resource-audience, so their tokens carry no regional aud and get 401 on mcp-<region>. (2) The doc says the legacy yomo-mcp-resource-audience mapper (aud=https://mcp.tidbkit.com) is superseded, but the live deployments still verify that audience: jay-ws (mcp.tidbkit.com) and the running us-east-1 ECS task (YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com). Removing it before those move breaks them.",
-      "failure_scenario": "Apply the new realm script: Claude Code's existing tidb-mcp-use1 connection starts failing with 401, and new registrations work only against mcp-<region> hosts.",
-      "fix": "In the doc and script: add an explicit step that attaches mcp-resource-audience as a default scope to every existing client (loop over clients from the admin API, or document re-registration). Keep an https://mcp.tidbkit.com mapper (in mcp-resource-audience or the legacy one) until jay-ws and the live us-east-1 task have switched YOMO_MCP_AUDIENCE, and list its removal as the last rollout step in the README.",
-      "acceptance": "After running the documented steps on the realm, a token from an already-registered DCR client contains both regional audiences and (during migration) https://mcp.tidbkit.com.",
-      "status": "open",
-      "resolution": null,
-      "pre_existing": false
-    },
     {
       "id": "R01",
       "severity": "high",
@@ -283,6 +338,62 @@
       "review_3": {
         "verdict": "verified",
         "note": "capture_signals returns contextlib.nullcontext(). Reviewer ran run_regional_http_servers in a real process on jay-ws: internal /healthz 200, public 200, real SIGTERM -> coroutine returned, exit code 0."
+      }
+    },
+    {
+      "id": "R22",
+      "severity": "high",
+      "category": "correctness",
+      "area": "pytidb",
+      "verdict": "CONFIRMED",
+      "title": "TLS not enabled for TiDB Cloud Starter private endpoint host (gateway01-privatelink.<region>...)",
+      "file": "pytidb/utils.py",
+      "line": 14,
+      "also_in": [
+        "pytidb/client.py:83",
+        "pytidb/ext/mcp/server.py:146"
+      ],
+      "spec_ref": "§6 meta DB per region over PrivateLink",
+      "problem": "TIDB_SERVERLESS_HOST_PATTERN required 'gateway\\d{2}\\.' but Starter's private DNS name is gateway01-privatelink.us-east-1.prod.aws.tidbcloud.com (hyphen). pytidb therefore connected without TLS, which TiDB Cloud rejects.",
+      "failure_scenario": "tidb-mcp / mcp-admin with TIDB_HOST=gateway01-privatelink.us-east-1.prod.aws.tidbcloud.com cannot open the meta DB.",
+      "fix": "Pattern changed to 'gateway\\d{2}[.-](.+)\\.(prod|dev|staging)\\.(shared\\.)?(aws|alicloud)\\.tidbcloud\\.com' plus test_serverless_host_pattern_covers_private_endpoints.",
+      "acceptance": "Public, dotted-privatelink and hyphenated-privatelink hosts match; non-TiDB-Cloud hosts do not; meta DB connects over TLS in ECS.",
+      "status": "fixed",
+      "pre_existing": true,
+      "resolution": "Fixed by the reviewer in the working tree on jay-ws (uncommitted): pytidb/utils.py and tests/test_regional_deployment.py. Shipped in emaxchou/tidb-mcp:v0.0.2 and emaxchou/tidb-mcp-admin:v0.0.1; both connect to the us-east-1 meta DB.",
+      "review_4": {
+        "verdict": "verified",
+        "note": "46 tests pass; live us-east-1 tasks start and pass the deployment_info check over the private endpoint. Implementer: keep and commit this change."
+      },
+      "review_5": {
+        "verdict": "verified",
+        "note": "Still present and tested."
+      }
+    },
+    {
+      "id": "R33",
+      "severity": "high",
+      "category": "deployment",
+      "area": "terraform",
+      "verdict": "CONFIRMED",
+      "title": "R26 restructure moves live resources to new addresses with no moved blocks: next apply destroys and recreates mcp-admin and cloudflared",
+      "file": "deploy/terraform/envs/us-east-1/main.tf",
+      "line": 184,
+      "also_in": [
+        "deploy/terraform/envs/ap-northeast-1/main.tf",
+        "deploy/terraform/modules/mcp-cloudflared/main.tf"
+      ],
+      "spec_ref": "R26",
+      "problem": "The live us-east-1 state (terraform state list, 2026-12-16) holds module.region.aws_ecs_service.cloudflared, module.region.aws_ecs_task_definition.cloudflared and module.service[\"mcp-admin\"].* (ECS service, task definition, IAM roles exec/task, log group, security group and its rules). The new code puts them at module.cloudflared.aws_ecs_service.this / aws_ecs_task_definition.this and module.service_client[\"mcp-admin\"].*. There is no moved block anywhere, so Terraform plans to destroy the old objects and create new ones with the same names.",
+      "failure_scenario": "User runs terraform apply in us-east-1: creates race the destroys and fail on existing names (IAM role mcp-...-mcp-admin-exec, log group, ECS service 'mcp-admin'/'cloudflared' in the same cluster), or succeed after the old ones are gone; either way both public hostnames go down, the mcp-admin security group is replaced (meta DB endpoint and tidb-mcp internal 8081 rules recreated), and the mcp-admin log history is deleted. Tokyo has the same addresses.",
+      "fix": "Add moved blocks in both envs/*/main.tf (a moved block whose 'from' is not in state is a no-op):\nmoved {\n  from = module.region.aws_ecs_service.cloudflared\n  to   = module.cloudflared.aws_ecs_service.this\n}\nmoved {\n  from = module.region.aws_ecs_task_definition.cloudflared\n  to   = module.cloudflared.aws_ecs_task_definition.this\n}\nmoved {\n  from = module.service[\"mcp-admin\"]\n  to   = module.service_client[\"mcp-admin\"]\n}\nDocument in the README that any other service without internal_port needs the same module.service -> module.service_client move. Add a test that asserts the three moved blocks exist in both envs.",
+      "acceptance": "terraform plan in us-east-1 shows the three moves ('has moved to'), no destroy/create of any aws_ecs_service, aws_iam_role, aws_cloudwatch_log_group or aws_security_group; only in-place updates (force_new_deployment/triggers) remain. The maintainer runs the plan (jay-ws cannot).",
+      "status": "wont_fix",
+      "pre_existing": false,
+      "resolution": "Maintainer decision (2026-12-16): no moved blocks in the Terraform code. The live us-east-1 state is migrated once outside the code (terraform state mv for the three addresses, or destroy and re-apply) before the next apply. ap-northeast-1 has no state under this stack yet, so nothing to migrate there.",
+      "review_6": {
+        "verdict": "wont_fix_by_decision",
+        "note": "Implementer: do not add moved blocks. Nothing to change in code for R33."
       }
     },
     {
@@ -446,6 +557,42 @@
       }
     },
     {
+      "id": "R11",
+      "severity": "medium",
+      "category": "scope",
+      "area": "all",
+      "title": "An unrelated API-keys feature is mixed into the regional change",
+      "file": "pytidb/ext/mcp/store.py",
+      "line": 836,
+      "also_in": [
+        "pytidb/ext/mcp/crypto.py",
+        "docs/ddl/yomo_mcp_meta.sql (api_keys)",
+        "admin-web/backend/app/routes/api_keys.py",
+        "admin-web/frontend/src/components/ApiKeyPanel.tsx"
+      ],
+      "problem": "The api_keys table, the AAD scheme, the routes, the UI and the rotation and passphrase-change handling are not part of the spec. Bundled with this change, review and rollback get harder, and the new DDL ships with the regional migration.",
+      "failure_scenario": "Rolling back the regional change also removes API keys (or the reverse).",
+      "fix": "Split it into its own commit or PR with its own tests and spec section. Keep this change limited to the spec.",
+      "acceptance": "The git history has separate commits: regional deployment and API keys.",
+      "status": "resolved",
+      "resolution": "Maintainer decision: committed separately. 005b9ad = regional deployment, 639b3a3 = API keys (branch feat/regional-deployment).",
+      "verdict": "CONFIRMED",
+      "pre_existing": false,
+      "spec_ref": null,
+      "review_2": {
+        "verdict": "needs_discussion",
+        "note": "Agreed this is the maintainer's decision. Reviewer recommendation: commit API keys as a separate commit before or after the regional commit; no history rewrite is needed because nothing is committed yet."
+      },
+      "review_3": {
+        "verdict": "needs_discussion",
+        "note": "Unchanged; maintainer decision. Recommend committing API keys as a separate commit."
+      },
+      "review_4": {
+        "verdict": "resolved",
+        "note": "Split into two commits; nothing left to do."
+      }
+    },
+    {
       "id": "R12",
       "severity": "medium",
       "category": "test-coverage",
@@ -489,6 +636,171 @@
       "review_3": {
         "verdict": "verified",
         "note": "Loopback-only binding confirmed in docker-compose.yml."
+      }
+    },
+    {
+      "id": "R21",
+      "severity": "medium",
+      "category": "rollout",
+      "area": "keycloak",
+      "verdict": "CONFIRMED",
+      "title": "Keycloak doc/script still describe per-region audiences and DCR; realm now uses one shared audience and fixed clients",
+      "file": "docs/keycloak-mcp-realm.md",
+      "line": 472,
+      "also_in": [
+        "deploy/terraform/envs/us-east-1/terraform.tfvars (live: YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com)"
+      ],
+      "spec_ref": "K1, §6 Migration",
+      "problem": "The maintainer changed the Keycloak design during the us-east-1 rollout, and the repo no longer matches the live realm: (1) all regions use ONE shared MCP audience https://mcp.tidbkit.com (no per-region mappers, no realm default scope mcp-resource-audience); (2) dynamic client registration is disabled (anonymous Trusted Hosts policy matches no host) and the DCR clients were deleted; MCP tools use fixed public clients (PKCE S256, localhost redirect URIs, default scope tidb-mcp:read, Audience mapper https://mcp.tidbkit.com, never tidb-mcp-unlock); (3) mcp-admin-web needs an Audience mapper tidb-mcp-unlock (access token only) - without it the regional admin rejects every token (InvalidAudienceError); (4) Web origins must be bare origins (https://mcp-admin-<region>.tidbkit.com, no path): an entry with /* never matches and breaks the browser token exchange (no CORS header). tests/test_regional_deployment.py::test_keycloak_doc_provisions_regional_audience asserts the old design.",
+      "failure_scenario": "Someone follows docs/keycloak-mcp-realm.md for a new region: they add per-region audiences and a realm default scope, keep DCR open, omit the tidb-mcp-unlock mapper and add Web origins with /*. Result seen on 2026-12-15: admin login loops (no CORS header, then 401 InvalidAudienceError).",
+      "fix": "Rewrite docs/keycloak-mcp-realm.md section 3.4 and the admin-client section: shared audience https://mcp.tidbkit.com on each fixed MCP client (document creating one, e.g. tidb-mcp, and `claude mcp add ... --client-id <id> --callback-port 8765`); DCR disabled via the anonymous Trusted Hosts policy (host check on, a never-matching host such as 192.0.2.1, never delete the other anonymous policies); mcp-admin-web: redirect URIs and post-logout URIs https://mcp-admin-<region>.tidbkit.com/*, Web origins https://mcp-admin-<region>.tidbkit.com (no path), Audience mapper tidb-mcp-unlock (access token on, ID token off), AMR + auth_time mappers. State explicitly that tidb-mcp-unlock must never be on an MCP client or a realm default scope. Remove the mcp-resource-audience script. Set YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com in both terraform.tfvars.example files (see R27) and update the test to assert the new design.",
+      "acceptance": "Doc and test describe shared audience + fixed clients + DCR disabled + tidb-mcp-unlock mapper on mcp-admin-web only + bare Web origins; no reference to mcp-resource-audience or per-region MCP audiences remains; pytest passes.",
+      "status": "fixed",
+      "resolution": "docs/keycloak-mcp-realm.md rewritten to the live design: one shared MCP audience https://mcp.tidbkit.com (set as YOMO_MCP_AUDIENCE in both tfvars examples and as a per-client audience mapper, no realm default scope); fixed public MCP clients (PKCE S256, localhost redirects, default scope tidb-mcp:read, onboarding via `claude mcp add ... --client-id ... --callback-port 8765`); DCR disabled through an anonymous Trusted Hosts policy matching the never-matching host 192.0.2.1 (the other anonymous policies are kept); the tidb-mcp-unlock audience mapper documented on mcp-admin-web only (access token on, ID token off); and Web origins documented as bare origins with no path. The legacy mcp-resource-audience scope and the per-region $REGION.tidbkit.com mappers are gone (the bootstrap script's client-registration block was replaced by the Trusted Hosts component; sections 2/3.1/3.2/3.4/4.1/8/11/12 updated). tests/test_regional_deployment.py::test_keycloak_doc_uses_shared_audience_and_fixed_clients asserts the new design and that no old-design reference remains; the live realm was not changed (out of scope).",
+      "pre_existing": false,
+      "review_4": {
+        "verdict": "reopened_scope_changed",
+        "note": "Scope replaced by the maintainer's decisions (shared audience, fixed clients, DCR disabled). Two of the four points above caused real login failures in us-east-1."
+      },
+      "review_5": {
+        "verdict": "verified_with_followup",
+        "note": "Doc rewritten for shared audience, fixed clients, DCR disabled, admin-only unlock mapper, bare Web origins. Inventory accuracy items tracked as R32."
+      }
+    },
+    {
+      "id": "R23",
+      "severity": "medium",
+      "category": "correctness",
+      "area": "mcp-server",
+      "verdict": "CONFIRMED",
+      "title": "/unlock-status requires a fresh login (auth_time <= 600 s) although it is read-only",
+      "file": "pytidb/ext/mcp/server.py",
+      "line": 666,
+      "also_in": [
+        "pytidb/ext/mcp/server.py:440 (_internal_identity defaults)"
+      ],
+      "spec_ref": "§4 internal listener",
+      "problem": "unlock_status_route calls _internal_identity(request) with the defaults require_mfa=True, require_freshness=True. The admin SPA renews tokens silently, which never updates auth_time, so 10 minutes after login every status call returns 403 'fresh authentication required'.",
+      "failure_scenario": "Observed in us-east-1 on 2026-12-15: admin shows 'The MCP server could not be reached' and 0 unlocked while tidb-mcp is healthy; tidb-mcp logs GET /unlock-status 403.",
+      "fix": "Call _internal_identity(request, require_freshness=False) in unlock_status_route (keep MFA, same as /test-connection). Freshness stays on /unlock only.",
+      "acceptance": "Test: token with amr=otp and auth_time 1 h old -> /unlock-status 200, /unlock 403; token without otp -> /unlock-status 403.",
+      "status": "fixed",
+      "resolution": "unlock_status_route now calls _internal_identity(request, require_freshness=False) (pytidb/ext/mcp/server.py:672), so a silently renewed token whose auth_time never advances can still read status; MFA stays required and /unlock keeps require_freshness=True. tests/test_regional_deployment.py::test_unlock_status_needs_no_freshness_but_unlock_does asserts /unlock-status returns 200 with auth_time 1 h old while /unlock returns 403, and test_unlock_status_still_requires_mfa asserts a token without otp still gets 403.",
+      "pre_existing": false,
+      "review_5": {
+        "verdict": "verified",
+        "note": "unlock_status_route uses require_freshness=False and keeps MFA; tests cover old auth_time -> 200 on /unlock-status, 403 on /unlock, and no-otp -> 403."
+      }
+    },
+    {
+      "id": "R25",
+      "severity": "medium",
+      "category": "ux",
+      "area": "admin-web",
+      "verdict": "CONFIRMED",
+      "title": "Admin SPA loops silently through Keycloak on a persistent 401",
+      "file": "admin-web/frontend/src/auth/mfa.ts",
+      "line": 103,
+      "also_in": [
+        "admin-web/backend/app/security.py (Rejected token log)"
+      ],
+      "spec_ref": "K1-K3",
+      "problem": "useApiErrorHandler treats every 401 as an expired session and calls onUnauthorized (sign-in redirect). When the 401 is permanent (wrong audience, issuer, scope) the page signs in, gets 401 and redirects again every ~4 s with no message.",
+      "failure_scenario": "Observed: mcp-admin-web without the tidb-mcp-unlock mapper -> endless login loop, user sees no error.",
+      "fix": "Backend: return a machine-readable 401 code (e.g. invalid_audience / invalid_token) without leaking token details. SPA: redirect at most once per page load (sessionStorage guard); if a freshly obtained token still gets 401, stop and show the reason and the expected Keycloak setting.",
+      "acceptance": "With the audience mapper removed, the page shows an error after one redirect instead of looping; normal expiry still re-authenticates.",
+      "status": "fixed",
+      "resolution": "admin-web/backend/app/security.py get_claims now catches jwt.exceptions.InvalidAudienceError and returns a structured 401 with code invalid_audience (any other failure yields invalid_token), without leaking token details. The SPA stores a sessionStorage guard (admin-web/frontend/src/api/client.ts: hasRedirectedAfterUnauthorized / markRedirectedAfterUnauthorized / clearUnauthorizedRedirectGuard, cleared on success and on 204) and admin-web/frontend/src/auth/mfa.ts redirects at most once per tab session; a second 401 right after a fresh sign-in stops and shows the expected Keycloak setting (INVALID_AUDIENCE_HINT from the invalid_audience code) instead of looping. tests/test_regional_deployment.py::test_admin_get_claims_reports_invalid_audience, test_admin_get_claims_reports_invalid_token and test_spa_redirects_at_most_once_on_persistent_401 cover the codes and the guard. Browser verification of the loop still needs a manual run against a realm without the mapper.",
+      "pre_existing": false,
+      "review_5": {
+        "verdict": "verified_with_followup",
+        "note": "The redirect-once guard stops the silent loop and the 401 code invalid_audience produces a clear hint. Two gaps remain, tracked as R30."
+      }
+    },
+    {
+      "id": "R26",
+      "severity": "medium",
+      "category": "deployment",
+      "area": "terraform",
+      "verdict": "CONFIRMED",
+      "title": "cloudflared cannot resolve services added after its tasks started (Service Connect)",
+      "file": "deploy/terraform/modules/mcp-region/main.tf",
+      "line": 209,
+      "also_in": [
+        "deploy/terraform/envs/us-east-1/main.tf (module.region / module.service)"
+      ],
+      "spec_ref": "§8",
+      "problem": "ECS Service Connect gives a task only the endpoints that existed when the task started. Adding mcp-admin created its discovery name, but the running cloudflared tasks were not redeployed, so the tunnel failed with 'lookup mcp-admin on 10.61.0.2:53: no such host' (Cloudflare 502). Same for any new service or new internal alias.",
+      "failure_scenario": "Observed in us-east-1 after the apply that added mcp-admin; fixed manually with ecs UpdateService --force-new-deployment on cloudflared.",
+      "fix": "Set force_new_deployment = true on aws_ecs_service.cloudflared and on aws_ecs_service.this (it only acts when the service has an in-place diff). Order the redeploy after the services exist: move the cloudflared ECS service (and its task definition) out of mcp-region into a small module or env-level resource that depends_on = [module.service]; for internal clients, derive the trigger from the server's ECS service (e.g. pass module.service[server].service_arn / discovery name output into the client's trigger) or split clients and servers into two module blocks so clients depend on servers. Keep the README fallback. Note in the README that the first apply after this change redeploys every service once (triggers go from empty to a value), including tidb-mcp, which drops in-memory unlock state.",
+      "acceptance": "terraform plan for 'add a new public service' shows cloudflared updated with force_new_deployment and ordered after the new aws_ecs_service (check terraform graph or depends_on); the same for mcp-admin vs tidb-mcp internal alias; test asserts force_new_deployment = true and the dependency.",
+      "status": "fixed",
+      "resolution": "Round 5 fixed both gaps the review_5 note calls out. (1) The triggers are now paired with a real redeploy: aws_ecs_service.this in modules/mcp-service/main.tf and aws_ecs_service.this in the new modules/mcp-cloudflared/main.tf both set force_new_deployment = true alongside `triggers = { service_connect_names = sha1(jsonencode(sort(var.service_connect_names))) }`, so UpdateService is sent with ForceNewDeployment=true and ECS starts new tasks. (2) Ordering is explicit: the cloudflared task definition and ECS service moved out of modules/mcp-region into modules/mcp-cloudflared; each env now has two blocks, module.service (for_each = local.service_servers) and module.service_client (for_each = local.service_clients) whose service_connect_names reference module.service[server_name].internal_discovery_names (a new output), so clients are ordered after the servers they discover; module \"cloudflared\" declares depends_on = [module.service, module.service_client], so cloudflared is redeployed after every service exists. Evidence from `terraform graph` (deploy/terraform/envs/us-east-1): `module.service_client.aws_ecs_service.this -> module.service.aws_ecs_service.this` (client after server) and `module.service_client.aws_ecs_service.this -> module.service.aws_iam_role_policy.exec_secrets`. terraform fmt -check -recursive and validate pass for both envs. deploy/terraform/README.md still documents the freeze-at-task-start behaviour, the first-apply redeploy caveat and the manual aws ecs update-service --force-new-deployment fallback. test_service_connect_redeploy_trigger_present asserts the trigger wiring; the end-to-end 'add a service, apply once' acceptance still needs a real apply (listed in implementer_report.round_5.not_verifiable_here).",
+      "pre_existing": false,
+      "review_5": {
+        "verdict": "reopened",
+        "note": "The triggers are wired, but (1) aws_ecs_service.triggers only makes the diff non-empty: UpdateService is sent with ForceNewDeployment = var/force_new_deployment, which is unset (false) in both modules, so ECS does not start new tasks. The provider docs pair triggers with force_new_deployment = true (example 'Redeploy Service On Every Apply'). (2) Even with that fixed there is no ordering: module.region (cloudflared) does not depend on module.service, and the module.service[*] instances do not depend on each other, so cloudflared/mcp-admin may be redeployed in parallel with, or before, creating the service whose discovery name they need, and the new tasks would still not see it. test_service_connect_redeploy_trigger_present only checks strings, so it cannot catch either problem."
+      },
+      "review_6": {
+        "verdict": "verified_with_followup",
+        "note": "force_new_deployment = true is paired with triggers in both modules; cloudflared moved to modules/mcp-cloudflared with depends_on = [module.service, module.service_client]; clients reference module.service[server].internal_discovery_names, so they are ordered after their servers. The restructure changed resource addresses without moved blocks: tracked as R33."
+      }
+    },
+    {
+      "id": "R27",
+      "severity": "medium",
+      "category": "deployment",
+      "area": "terraform",
+      "verdict": "CONFIRMED",
+      "title": "tfvars examples are wrong for Starter and a placeholder image tag deployed caused an outage",
+      "file": "deploy/terraform/envs/us-east-1/terraform.tfvars.example",
+      "line": 20,
+      "also_in": [
+        "deploy/terraform/envs/ap-northeast-1/terraform.tfvars.example",
+        "deploy/terraform/envs/*/variables.tf (services)"
+      ],
+      "spec_ref": "§6, §8",
+      "problem": "(1) TIDB_HOST uses 'gateway01.privatelink.<region>...' but TiDB Cloud Starter's private DNS name is 'gateway01-privatelink.<region>...'; (2) YOMO_MCP_AUDIENCE is per region, but the decision is the shared https://mcp.tidbkit.com (R21); (3) the mcp-admin service has no TIDB_HOST, so it cannot reach the meta DB; (4) images default to '...:REPLACE-TAG' and nothing rejects it: an apply with the placeholder stopped the running tidb-mcp task and left us-east-1 MCP down ~6 min (CannotPullContainerError); (5) the examples use ECR, while the maintainer deploys from Docker Hub (emaxchou/tidb-mcp, emaxchou/tidb-mcp-admin).",
+      "failure_scenario": "Copying the example as-is deploys services that cannot connect, cannot be pulled, or reject every MCP token.",
+      "fix": "Fix (1)-(3) in both examples; show Docker Hub images as the default with ECR as a comment; add a validation on var.services: !can(regex(\"REPLACE\", s.image)) and no value of environment/secrets containing REPLACE, with a clear error. Mention that the Starter endpoint service may be offered in a single AZ (see R28).",
+      "acceptance": "terraform plan with any REPLACE placeholder fails validation; examples match the live us-east-1 tfvars apart from IDs.",
+      "status": "fixed",
+      "resolution": "Both terraform.tfvars.example files now default to the Docker Hub images (emaxchou/tidb-mcp:v0.0.2, emaxchou/tidb-mcp-admin:v0.0.1) with the ECR forms kept as comments, set the shared YOMO_MCP_AUDIENCE=https://mcp.tidbkit.com, use the hyphenated gateway01-privatelink.<region>.prod.aws.tidbcloud.com TIDB_HOST on BOTH tidb-mcp and mcp-admin, add the endpoint_only_azs hint (R28), and warn that every REPLACE fails validation. A third validation on var.services in both envs' variables.tf rejects any 'REPLACE' in services.*.image, services.*.environment or services.*.secrets at plan time (alltrue/flatten/concat + can(regex(\"REPLACE\", ...))). tests/test_regional_deployment.py::test_tfvars_placeholder_validation_present and test_tfvars_examples_match_the_live_region assert both; terraform validate passes for both envs.",
+      "pre_existing": false,
+      "review_5": {
+        "verdict": "verified",
+        "note": "Placeholder validation covers image, environment and secrets in both envs; examples use Docker Hub tags, shared audience, hyphenated TIDB_HOST on both services and the endpoint_only_azs hint. Small follow-up in R32 (TIDB_USERNAME prefix)."
+      }
+    },
+    {
+      "id": "R28",
+      "severity": "medium",
+      "category": "deployment",
+      "area": "terraform",
+      "verdict": "CONFIRMED",
+      "title": "Meta DB endpoint fails when the TiDB endpoint service is not offered in the VPC's AZs",
+      "file": "deploy/terraform/modules/mcp-network/main.tf",
+      "line": 149,
+      "also_in": [
+        "deploy/terraform/modules/mcp-network/variables.tf",
+        "deploy/terraform/envs/*/main.tf",
+        "deploy/terraform/envs/*/variables.tf"
+      ],
+      "spec_ref": "§8",
+      "problem": "The us-east-1 Starter service vpce-svc-0062ecf0683441c2e is offered only in us-east-1d, but the VPC has subnets in 1a/1b, and aws_vpc_endpoint.meta_db put the endpoint in every private subnet.",
+      "failure_scenario": "terraform apply fails creating the interface endpoint (subnet AZ not supported by the service).",
+      "fix": "Reviewer added var.endpoint_only_azs (endpoint-only /24 subnets at cidrsubnet(cidr, 8, 200+i), no ECS tasks, no routes), a data.aws_vpc_endpoint_service lookup, subnet filtering by the service's availability_zones, and a precondition with a clear error.",
+      "acceptance": "Endpoint created in us-east-1d only; ECS services unchanged; terraform validate passes in both envs.",
+      "status": "fixed",
+      "pre_existing": false,
+      "resolution": "Fixed by the reviewer in the working tree on jay-ws (uncommitted). Applied in us-east-1: vpce-0895f7f99124f76d4 available in subnet-053d4808e382b12bf (us-east-1d), private DNS on, TCP 4000 only from the tidb-mcp SG.",
+      "review_4": {
+        "verdict": "verified",
+        "note": "Implementer: keep and commit; also allow mcp-admin's SG (meta_db_client=true) - already in the live tfvars; add both to the examples (R27)."
+      },
+      "review_5": {
+        "verdict": "verified",
+        "note": "Still present; validate passes."
       }
     },
     {
@@ -637,6 +949,111 @@
         "verdict": "verified",
         "note": "DNS names resolved via getaddrinfo in the worker thread and every address checked; /lock distinguishes None from []. Accepted residual: the meta-DB check compares against the TIDB_HOST name, not its resolved IPs, and resolve-then-connect is not rebinding-proof; the port allow-list (4000/3306) + MFA + rate limit bound the impact."
       }
+    },
+    {
+      "id": "R24",
+      "severity": "low",
+      "category": "ux",
+      "area": "admin-web",
+      "verdict": "CONFIRMED",
+      "title": "Admin reports every /unlock-status failure as 'MCP server could not be reached'",
+      "file": "admin-web/backend/app/routes/connections.py",
+      "line": 214,
+      "also_in": [
+        "admin-web/frontend/src/components/UnlockPanel.tsx:182",
+        "admin-web/frontend/src/pages/UnlockApprovalPage.tsx:227"
+      ],
+      "spec_ref": "§4",
+      "problem": "_aggregate_unlock_status catches every exception and returns reachable=False, so 401/403 auth failures (R23, missing audience/MFA) look like a network outage.",
+      "failure_scenario": "Operator debugs networking/security groups while the real cause is an auth rule (happened during the us-east-1 rollout).",
+      "fix": "Distinguish urllib HTTPError (report status and the MCP error message, e.g. 'fresh authentication required') from connection errors; show the reason in the banner. Log the upstream status at WARNING.",
+      "acceptance": "With R23 unfixed, the banner says the MCP server refused the request with the reason; with tidb-mcp stopped it says unreachable.",
+      "status": "fixed",
+      "resolution": "_aggregate_unlock_status (admin-web/backend/app/routes/connections.py) now returns a 4-tuple (available, unlocked, expires_in, message): a urllib.error.HTTPError is logged at WARNING and yields 'The MCP server refused the request (<status>): <mcp reason>' (e.g. 'fresh authentication required'), while connection errors keep 'Could not reach this region's MCP server'. unlock_status and list_keys forward the reason (unlock_message added to KeysOut and KeysResult; UnlockPanel.tsx and UnlockApprovalPage.tsx show it as unavailableReason) and chat.py does the same. tests/test_regional_deployment.py::test_aggregate_unlock_status_reports_auth_rejection and test_aggregate_unlock_status_reports_unreachable assert the two messages.",
+      "pre_existing": false,
+      "review_5": {
+        "verdict": "verified",
+        "note": "HTTPError is reported with status and MCP reason; URLError/TimeoutError/OSError as unreachable (HTTPError caught first, correct since it subclasses URLError). Banner shows the reason in both pages and chat."
+      }
+    },
+    {
+      "id": "R30",
+      "severity": "low",
+      "category": "ux",
+      "area": "admin-web",
+      "verdict": "CONFIRMED",
+      "title": "R25 guard: no way to sign in again after the Keycloak fix; chat and passphrase 401s bypass the guard",
+      "file": "admin-web/frontend/src/auth/mfa.ts",
+      "line": 122,
+      "also_in": [
+        "admin-web/frontend/src/api/client.ts:48",
+        "admin-web/frontend/src/components/ChatPanel.tsx:48",
+        "admin-web/frontend/src/components/ChatPanel.tsx:166",
+        "admin-web/frontend/src/components/PassphrasePanel.tsx:119",
+        "admin-web/frontend/src/components/PassphrasePanel.tsx:210"
+      ],
+      "spec_ref": "R25",
+      "problem": "(1) The guard flag stays in sessionStorage until a request succeeds. After the operator fixes the audience mapper and reloads, the SPA still holds the old token (wrong aud), gets 401, sees the flag and only shows the hint; it never fetches a new token. The user must find Sign out or close the tab. (2) ChatPanel (stream and interrupt) and PassphrasePanel call onUnauthorized directly, so they still redirect on every 401 without the guard.",
+      "failure_scenario": "Audience mapper missing -> hint shown (good) -> admin adds the mapper -> user reloads -> same hint forever in that tab.",
+      "fix": "Give the hint a 'Sign in again' action that clears the guard, calls removeUser() and then signinRedirect(). Route the ChatPanel/PassphrasePanel 401 paths through useApiErrorHandler (or a shared helper that checks and sets the guard).",
+      "acceptance": "After the mapper is fixed, one click on 'Sign in again' gets a new token and loads data; a persistent 401 from chat or passphrase calls shows the hint instead of looping.",
+      "status": "fixed",
+      "resolution": "Both parts fixed. (1) admin-web/frontend/src/auth/mfa.ts adds useSignInAgain(): it clears the R25 guard (clearUnauthorizedRedirectGuard), remembers the return path and runs removeUser().then(signinRedirect()), and useApiErrorHandler now returns { handleError, needsSignIn, signInAgain } so any panel can render a 'Sign in again' action that drops the stale token and fetches a fresh one. (2) Every 401 path now goes through the guard: a non-hook helper guardUnauthorized(err, onUnauthorized) redirects at most once and otherwise returns the audience/401 hint, and ChatPanel (stream + interrupt fetches, via the AuthedHttpAgent 401 callback), PassphrasePanel (verify-passphrase and test-credential), ConnectionsPage, UnlockApprovalPage, UnlockPanel, ApiKeyPanel and UserPanel all route their 401s through handleError (PassphrasePanel/ChatPanel no longer call onUnauthorized directly). Each error render shows a ghost 'Sign in again' button when needsSignIn. npx tsc -b is clean and npm run lint reports 0 errors. tests/test_regional_deployment.py::test_spa_offers_sign_in_again_and_routes_panel_401s asserts useSignInAgain/clearUnauthorizedRedirectGuard/removeUser/signinRedirect/guardUnauthorized/ApiErrorHandler/needsSignIn in mfa.ts and the 'Sign in again' button + handleError(err) routing in both panels. The browser round-trip (mapper fixed -> one click -> data loads) still needs a live realm and is listed in implementer_report.round_5.not_verifiable_here.",
+      "pre_existing": false,
+      "review_6": {
+        "verdict": "verified",
+        "note": "useSignInAgain clears the guard, removes the cached user and redirects; ChatPanel and PassphrasePanel now go through guardUnauthorized / handleError; every panel shows 'Sign in again'."
+      }
+    },
+    {
+      "id": "R31",
+      "severity": "low",
+      "category": "hygiene",
+      "area": "tests",
+      "verdict": "CONFIRMED",
+      "title": "ruff format --check fails on tests/test_regional_deployment.py",
+      "file": "tests/test_regional_deployment.py",
+      "line": 827,
+      "also_in": [],
+      "spec_ref": null,
+      "problem": "Three new tests are not formatted (lines ~827, ~899, ~929). The implementer report only lists terraform fmt; earlier rounds required ruff check and ruff format.",
+      "failure_scenario": "CI or pre-commit formatting check fails on the commit.",
+      "fix": "uv run ruff format tests/test_regional_deployment.py and report ruff check + format in the implementer report.",
+      "acceptance": "uv run ruff format --check pytidb tests admin-web/backend reports no files to reformat.",
+      "status": "fixed",
+      "resolution": "Ran `uv run ruff format tests/test_regional_deployment.py`; the file is now formatted. `uv run ruff check` reports 'All checks passed!' and `uv run ruff format --check pytidb tests admin-web/backend` reports '76 files already formatted'. Both commands are recorded in implementer_report.round_5.",
+      "pre_existing": false,
+      "review_6": {
+        "verdict": "verified",
+        "note": "ruff format --check: 76 files already formatted."
+      }
+    },
+    {
+      "id": "R32",
+      "severity": "low",
+      "category": "docs",
+      "area": "docs/terraform",
+      "verdict": "PLAUSIBLE",
+      "title": "Keycloak inventory and tfvars examples differ in small ways from the live setup",
+      "file": "docs/keycloak-mcp-realm.md",
+      "line": 48,
+      "also_in": [
+        "docs/keycloak-mcp-realm.md:72",
+        "deploy/terraform/envs/us-east-1/terraform.tfvars.example:52",
+        "deploy/terraform/envs/ap-northeast-1/terraform.tfvars.example"
+      ],
+      "spec_ref": "R21, R27",
+      "problem": "(1) The doc is titled an inventory of the live realm but lists fixed clients tidb-mcp and tidb-mcp-trae as existing; the reviewer cannot confirm they were created. (2) mcp-admin-web redirect/post-logout URIs omit https://mcp-admin.tidbkit.com/*, which is configured live. (3) The examples use TIDB_USERNAME = \"mcp_meta\"; TiDB Cloud Starter user names need the cluster prefix (<PREFIX>.mcp_meta), as the live us-east-1 user does.",
+      "failure_scenario": "A reader assumes the tidb-mcp client exists and runs `claude mcp add --client-id tidb-mcp`, getting 'client not found'; or copies TIDB_USERNAME without the prefix and the meta DB login fails.",
+      "fix": "Mark clients that are recommended but not yet created as 'to create' (or confirm with the maintainer); add the mcp-admin.tidbkit.com URIs or say they are legacy; use \"<PREFIX>.mcp_meta\" in both examples with a comment.",
+      "acceptance": "Doc matches the live realm (maintainer confirms the client list); examples show the Starter prefix.",
+      "status": "fixed",
+      "resolution": "docs/keycloak-mcp-realm.md now opens with a maintainer TODO block ('TODO (maintainer): confirm the live client list'); the fixed public MCP clients tidb-mcp / tidb-mcp-trae are marked 'to create' (summary table row annotated '— to create, see §3.1' and §3.1 headings/Client ID rows marked 'Status: to create'). The mcp-admin-web redirect and post-logout rows add https://mcp-admin.tidbkit.com/* and the web-origin row adds the bare https://mcp-admin.tidbkit.com, with a note that mcp-admin.tidbkit.com is the non-regional live host. Both terraform.tfvars.example files replace TIDB_USERNAME = \"mcp_meta\" with TIDB_USERNAME = \"<PREFIX>.mcp_meta\" plus the comment 'TiDB Cloud Starter user names need the cluster prefix'. tests/test_regional_deployment.py::test_keycloak_doc_marks_unconfirmed_clients_and_admin_host and test_tfvars_examples_use_the_starter_user_prefix assert all of the above. The live client list itself is left to the maintainer (TODO), per the round-5 instruction not to guess it.",
+      "pre_existing": false,
+      "review_6": {
+        "verdict": "verified",
+        "note": "Doc marks tidb-mcp / tidb-mcp-trae as 'to create' with a maintainer TODO and lists mcp-admin.tidbkit.com; examples use \"<PREFIX>.mcp_meta\"."
+      }
     }
   ],
   "review_rounds": [
@@ -663,6 +1080,39 @@
         "R11",
         "R21"
       ]
+    },
+    {
+      "round": 4,
+      "date": "2026-12-15",
+      "verdict": "changes_requested",
+      "summary": "Findings from the live us-east-1 rollout (tidb-mcp v0.0.2, mcp-admin v0.0.1, new us-east-1 Starter meta DB over PrivateLink). Reviewer fixed two blockers in the working tree (R22 TLS host pattern, R28 endpoint subnet AZ). Open: R23 /unlock-status freshness, R25 login loop, R26 cloudflared Service Connect redeploy, R27 tfvars examples and placeholder validation, R24 error reporting, and R21 rewritten for the shared-audience / fixed-client / no-DCR Keycloak design. R11 resolved by the split commits.",
+      "open_findings": [
+        "R21",
+        "R23",
+        "R25",
+        "R26",
+        "R27",
+        "R24"
+      ]
+    },
+    {
+      "round": 5,
+      "date": "2026-12-15",
+      "verdict": "changes_requested",
+      "summary": "Round-4 fixes checked: R23, R24, R27, R21 verified; R25 verified with follow-up R30. R26 reopened: the ECS triggers do not redeploy without force_new_deployment = true, and the redeploy is not ordered after the new service. New low findings: R30 (guard has no re-sign-in path, chat/passphrase bypass it), R31 (ruff format), R32 (doc/example accuracy). Reviewer re-ran: 56 tests pass, ruff check clean, ruff format fails on 1 file, tsc clean, terraform fmt/validate clean for both envs.",
+      "open_findings": [
+        "R26",
+        "R30",
+        "R31",
+        "R32"
+      ]
+    },
+    {
+      "round": 6,
+      "date": "2026-12-16",
+      "verdict": "approved",
+      "summary": "R26, R30, R31, R32 verified. R33 (address change): the R26 restructure changes the state addresses of cloudflared and mcp-admin without moved blocks, so the next apply would destroy and recreate them (confirmed against the live us-east-1 state); maintainer chose a one-time state migration instead of moved blocks (wont_fix in code). Reviewer re-ran: 59 tests pass, ruff check/format clean, tsc clean, terraform fmt/validate clean for both envs.",
+      "open_findings": []
     }
   ]
 }

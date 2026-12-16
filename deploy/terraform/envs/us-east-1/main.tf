@@ -71,6 +71,39 @@ locals {
       }]
     ) : []
   ])
+  # Every Service Connect discovery name ("name:port") in this region, public and
+  # internal. A running task only sees the endpoints that existed when it started,
+  # so cloudflared is redeployed when this set changes (R26).
+  all_discovery_names = sort(flatten([
+    for name, s in var.services : concat(
+      ["${name}:${s.container_port}"],
+      s.internal_port == null ? [] : [
+        "${name}${s.internal_discovery_suffix}:${s.internal_port}"
+      ],
+    )
+  ]))
+  # client -> servers whose internal alias it resolves (e.g. mcp-admin ->
+  # tidb-mcp). A client block references the server's internal_discovery_names
+  # output, which orders each client after its server so the alias exists before
+  # the client task starts (R26).
+  client_servers = {
+    for client in toset(flatten([for s in var.services : s.internal_clients])) :
+    client => sort([
+      for server_name, server in var.services : server_name
+      if server.internal_port != null && contains(server.internal_clients, client)
+    ])
+  }
+  # R26 ordering: two module blocks instead of one for_each. "servers" expose an
+  # internal Service Connect alias; "clients" resolve it. A client instance can
+  # reference a server instance's output, so each client is created after the
+  # server it depends on -- impossible in a single block (a module instance
+  # cannot reference its own siblings without a self-reference cycle).
+  service_servers = {
+    for name, s in var.services : name => s if s.internal_port != null
+  }
+  service_clients = {
+    for name, s in var.services : name => s if s.internal_port == null
+  }
 }
 
 module "network" {
@@ -82,6 +115,7 @@ module "network" {
   single_nat_gateway            = var.single_nat_gateway
   meta_db_endpoint_service_name = var.meta_db_endpoint_service_name
   meta_db_private_dns_enabled   = var.meta_db_private_dns_enabled
+  endpoint_only_azs             = var.endpoint_only_azs
   # App SGs are created below; environment-level rules avoid a module cycle.
   meta_db_client_security_group_ids = []
   tags                              = var.tags
@@ -95,7 +129,6 @@ module "region" {
   private_subnet_ids    = module.network.private_subnet_ids
   cloudflare_account_id = var.cloudflare_account_id
   cloudflare_zone_id    = var.cloudflare_zone_id
-  cloudflared_image     = var.cloudflared_image
   tags                  = var.tags
 
   routes = local.public_routes
@@ -103,7 +136,7 @@ module "region" {
 
 module "service" {
   source   = "../../modules/mcp-service"
-  for_each = var.services
+  for_each = local.service_servers
 
   name                      = each.key
   image                     = each.value.image
@@ -134,13 +167,82 @@ module "service" {
   tags                          = var.tags
 }
 
+# Services that only resolve internal aliases. Kept in a separate module block so
+# `service_connect_names` can reference the server instances above (ordering),
+# which a single for_each block cannot do (R26).
+module "service_client" {
+  source   = "../../modules/mcp-service"
+  for_each = local.service_clients
+
+  name                      = each.key
+  image                     = each.value.image
+  container_port            = each.value.container_port
+  cpu                       = each.value.cpu
+  memory                    = each.value.memory
+  cpu_architecture          = each.value.cpu_architecture
+  desired_count             = each.value.desired_count
+  stateful                  = each.value.stateful
+  internal_port             = each.value.internal_port
+  internal_discovery_suffix = each.value.internal_discovery_suffix
+  public                    = each.value.public
+  environment               = each.value.environment
+  secrets                   = each.value.secrets
+  task_role_policy_json     = each.value.task_role_policy_json
+  health_check_command      = each.value.health_check_command
+  # The internal names this service resolves. Referencing the server's output
+  # orders the client after its server (R26).
+  service_connect_names = flatten([
+    for server_name in try(local.client_servers[each.key], []) :
+    module.service[server_name].internal_discovery_names
+  ])
+
+  cluster_arn                   = module.region.cluster_arn
+  cluster_name                  = module.region.cluster_name
+  namespace_arn                 = module.region.namespace_arn
+  cloudflared_security_group_id = module.region.cloudflared_security_group_id
+  vpc_id                        = module.network.vpc_id
+  private_subnet_ids            = module.network.private_subnet_ids
+  tags                          = var.tags
+}
+
+# Merged view of all service instances (servers + clients) for the rules and
+# outputs that are agnostic to which block a service lives in.
+locals {
+  service_security_group_ids = merge(
+    { for k, m in module.service : k => m.security_group_id },
+    { for k, m in module.service_client : k => m.security_group_id },
+  )
+}
+
+module "cloudflared" {
+  source = "../../modules/mcp-cloudflared"
+
+  name                    = "mcp-${local.region_short}"
+  region_short            = local.region_short
+  cluster_arn             = module.region.cluster_arn
+  namespace_arn           = module.region.namespace_arn
+  private_subnet_ids      = module.network.private_subnet_ids
+  security_group_id       = module.region.cloudflared_security_group_id
+  execution_role_arn      = module.region.cloudflared_execution_role_arn
+  task_role_arn           = module.region.cloudflared_task_role_arn
+  log_group_name          = module.region.cloudflared_log_group_name
+  tunnel_token_secret_arn = module.region.tunnel_token_secret_arn
+  image                   = var.cloudflared_image
+  service_connect_names   = local.all_discovery_names
+  tags                    = var.tags
+
+  # Order the redeploy after the MCP services exist, so a new cloudflared task
+  # can resolve the discovery name of a service added in the same apply (R26).
+  depends_on = [module.service, module.service_client]
+}
+
 resource "aws_vpc_security_group_ingress_rule" "internal" {
   for_each = {
     for p in local.internal_pairs : "${p.client}->${p.server}" => p
   }
 
   security_group_id            = module.service[each.value.server].security_group_id
-  referenced_security_group_id = module.service[each.value.client].security_group_id
+  referenced_security_group_id = module.service_client[each.value.client].security_group_id
   from_port                    = each.value.port
   to_port                      = each.value.port
   ip_protocol                  = "tcp"
@@ -153,7 +255,7 @@ resource "aws_vpc_security_group_ingress_rule" "meta_db_clients" {
   }
 
   security_group_id            = module.network.meta_db_endpoint_security_group_id
-  referenced_security_group_id = module.service[each.key].security_group_id
+  referenced_security_group_id = local.service_security_group_ids[each.key]
   from_port                    = 4000
   to_port                      = 4000
   ip_protocol                  = "tcp"
@@ -184,7 +286,7 @@ output "hostnames" {
 
 output "service_security_groups" {
   description = "Allow these on the TiDB private endpoint (4000) / Aurora (3306) security groups"
-  value       = { for k, m in module.service : k => m.security_group_id }
+  value       = local.service_security_group_ids
 }
 
 output "meta_db_endpoint_dns" {

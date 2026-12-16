@@ -30,9 +30,10 @@ VPC mcp-<short>  (apne1: 10.60.0.0/16, use1: 10.61.0.0/16)
 | Path | What it creates |
 |---|---|
 | `modules/mcp-network` | Dedicated VPC and optional TiDB Cloud interface endpoint for the regional meta DB |
-| `modules/mcp-region` | ECS cluster, Service Connect namespace, Cloudflare tunnel + ingress rules + DNS records, tunnel token in Secrets Manager, cloudflared service |
+| `modules/mcp-region` | ECS cluster, Service Connect namespace, Cloudflare tunnel + ingress rules + DNS records, tunnel token in Secrets Manager, cloudflared roles/logs |
+| `modules/mcp-cloudflared` | The cloudflared task definition + ECS service, kept out of `mcp-region` so the environment can order its redeploy after the services (R26) |
 | `modules/mcp-service` | One service with public and optional internal Service Connect ports, dedicated roles, security group and logs |
-| `envs/ap-northeast-1` | Tokyo: `module.network` + `module.region` + `for_each` over `services` |
+| `envs/ap-northeast-1` | Tokyo: `module.network` + `module.region` + `module.service`/`module.service_client` + `module.cloudflared` |
 | `envs/us-east-1` | us-east-1: same, different CIDR and names |
 
 Each regional `services` map includes `tidb-mcp` and `mcp-admin`. The MCP service
@@ -132,3 +133,26 @@ terraform apply
 - cloudflared is stateless and runs 2 tasks; both join the same regional tunnel.
 - Do not share one tunnel between regions: Cloudflare would send a region's
   hostname to connectors in the other region.
+- **Service Connect discovery is frozen at task start (R26).** A running task can
+  only resolve the discovery names that existed when it started, so adding a
+  service (or internal alias) leaves the existing `cloudflared` / client tasks
+  unable to resolve it (`lookup mcp-admin ... no such host` → Cloudflare 502)
+  until they restart. Terraform now bumps a `service_connect_names` trigger on
+  `cloudflared` (in the `mcp-cloudflared` module) and on each service, and pairs
+  it with `force_new_deployment = true` so the in-place update actually starts
+  new tasks. The trigger alone only makes the diff non-empty; without
+  `force_new_deployment` ECS would update the service without replacing tasks.
+  Ordering is explicit: the environment runs `module.cloudflared` with
+  `depends_on = [module.service, module.service_client]`, and the client services
+  live in a separate `module.service_client` block whose `service_connect_names`
+  reference the `internal_discovery_names` output of their servers
+  (`module.service`). The two blocks break the self-reference a single `for_each`
+  block would create, and make each new client task start only after the
+  discovery name it needs already exists in the same apply.
+- **The first apply after this change redeploys every service once**, because the
+  trigger goes from unset to a value (use `terraform plan` to confirm before
+  applying). `force_new_deployment` also replaces tasks on the next apply; this
+  includes the stateful `tidb-mcp`, which clears its in-memory unlock state, so
+  users must approve again.
+- If a new service added out-of-band still 502s, force a redeploy manually:
+  `aws ecs update-service --cluster mcp-<short> --service cloudflared --force-new-deployment`.

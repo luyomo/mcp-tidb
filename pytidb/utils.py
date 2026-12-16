@@ -11,8 +11,10 @@ from sqlalchemy import Table
 from typing import Union
 from pytidb.orm.vector import VECTOR
 
+# Matches public (gateway01.<region>...) and private endpoint hosts
+# (gateway01.privatelink.<region>... and Starter's gateway01-privatelink.<region>...).
 TIDB_SERVERLESS_HOST_PATTERN = re.compile(
-    r"gateway\d{2}\.(.+)\.(prod|dev|staging)\.(shared\.)?(aws|alicloud)\.tidbcloud\.com"
+    r"gateway\d{2}[.-](.+)\.(prod|dev|staging)\.(shared\.)?(aws|alicloud)\.tidbcloud\.com"
 )
 
 
