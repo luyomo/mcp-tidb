@@ -7,11 +7,13 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install the root pytidb package (the worker reuses MetaStore).
+# Install the root pytidb package with the [mcp] extras: the worker imports
+# pytidb.ext.mcp.store, and that package also loads the MCP server modules.
+# README.md is required by pyproject.toml (hatchling validates it).
 COPY pytidb /tmp/pytidb/pytidb
-COPY pyproject.toml /tmp/pytidb/pyproject.toml
+COPY pyproject.toml README.md /tmp/pytidb/
 
-RUN pip install --no-cache-dir /tmp/pytidb && rm -rf /tmp/pytidb
+RUN pip install --no-cache-dir "/tmp/pytidb[mcp]" && rm -rf /tmp/pytidb
 
 # Install the worker package and its dependencies.
 COPY endpoint-worker /app/endpoint-worker
