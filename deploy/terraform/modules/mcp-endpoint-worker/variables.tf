@@ -72,6 +72,18 @@ variable "cpu_architecture" {
   default = "X86_64"
 }
 
+variable "hardened_runtime" {
+  description = "Read-only root filesystem, run_as_user, all Linux capabilities dropped, no core dumps; /tmp (heartbeat) is the only writable path. Needs an image built with the matching Dockerfile (non-root user, VOLUME /tmp)."
+  type        = bool
+  default     = true
+}
+
+variable "run_as_user" {
+  description = "uid:gid the container runs as when hardened_runtime is true"
+  type        = string
+  default     = "10001:10001"
+}
+
 variable "log_retention_days" {
   type    = number
   default = 30

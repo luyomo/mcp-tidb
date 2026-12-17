@@ -9,10 +9,11 @@ RUN npm run build
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp
 
 RUN groupadd --system --gid 10001 app \
-    && useradd --system --uid 10001 --gid app --home-dir /nonexistent app
+    && useradd --system --uid 10001 --gid app --home-dir /tmp app
 
 WORKDIR /srv/tidb-mcp
 COPY pyproject.toml README.md ./
@@ -26,6 +27,12 @@ RUN pip install --no-cache-dir ".[mcp]"
 # install from it rather than repeating the dependency list by hand.
 RUN pip install --no-cache-dir ./admin-web/backend
 COPY --from=frontend /build/dist ./admin-web/frontend/dist
+
+# The ECS task runs with a read-only root filesystem; /tmp is the only writable
+# path. Fargate copies the ownership of a VOLUME path into the task's scratch
+# volume, so the unprivileged user can write there.
+RUN chown 10001:10001 /tmp && chmod 1777 /tmp
+VOLUME ["/tmp"]
 
 USER 10001:10001
 WORKDIR /srv/tidb-mcp/admin-web/backend

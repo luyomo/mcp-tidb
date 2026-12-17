@@ -34,6 +34,7 @@ VPC mcp-<short>  (apne1: 10.60.0.0/16, use1: 10.61.0.0/16)
 | `modules/mcp-cloudflared` | The cloudflared task definition + ECS service, kept out of `mcp-region` so the environment can order its redeploy after the services (R26) |
 | `modules/mcp-service` | One service with public and optional internal Service Connect ports, dedicated roles, security group and logs |
 | `modules/mcp-endpoint-worker` | Optional isolated worker that creates/deletes AWS PrivateLink endpoints to TiDB Cloud clusters; no network port, pulls work from the meta DB |
+| `modules/mcp-security-alerts` | SNS topic + EventBridge rules: ECS Exec / service / task definition changes, IAM changes on `mcp-*` roles, secret reads outside ECS |
 | `envs/ap-northeast-1` | Tokyo: `module.network` + `module.region` + `module.service`/`module.service_client` + `module.cloudflared` |
 | `envs/us-east-1` | us-east-1: same, different CIDR and names |
 
@@ -67,6 +68,10 @@ an `envs/` folder and provision that region's own DB/key material.
    (or use cross-region replication) and set fixed tags. Build the admin image
    from the repository root with
    `docker build -f admin-web/Dockerfile -t yomo-mcp-admin:<tag> .`.
+   The task definitions run every container hardened (see
+   [Runtime hardening](#runtime-hardening)), which needs images built from these
+   Dockerfiles (non-root user 10001, `VOLUME ["/tmp"]`); older images cannot
+   write `/tmp` and the worker's health check fails.
 5. **App secrets**: store distinct `K_SERVER_V1` values per region. The MCP and
    admin in one region must use the same regional key and meta DB credentials.
    Reference JSON secret keys as `"<secret-arn>:<KEY>::"`; plain settings go in
@@ -140,23 +145,32 @@ How it works:
   (region, owner allowlist, AZ overlap, plan limit) and only then calls EC2.
   It exposes **no network port** and is not on Service Connect.
 - The worker's task role is the only principal with `ec2:CreateVpcEndpoint`,
-  `ec2:ModifyVpcEndpoint` and `ec2:DeleteVpcEndpoints`, and every write is
-  scoped by the `mcp:owner = endpoint-worker` tag and this VPC. Endpoints
-  created out of band are never touched.
+  `ec2:ModifyVpcEndpoint` and `ec2:DeleteVpcEndpoints`. Create is allowed only
+  for endpoint services owned by `tidb_cloud_service_owner_ids`, only in this
+  VPC/subnets/SG, and only with the request tag `managed-by =
+  mcp-endpoint-worker`; modify/delete only on endpoints carrying that tag.
+  Endpoints created out of band are never touched.
 - The worker's security group has **no ingress**; egress is HTTPS (443) plus
-  TCP 4000 to the regional meta DB endpoint. Customer endpoints get their own
-  SG (`<cluster>-endpoint-worker-customer-endpoints-sg`) whose only ingress is
+  TCP 4000 to the regional meta DB endpoint, whose SG accepts the worker SG.
+  Customer endpoints get their own SG
+  (`<cluster>-endpoint-worker-customer-endpoints-sg`) whose only ingress is
   TCP 4000 from the regional `tidb-mcp` service SG.
 
-Required settings (all four together, enforced by variable validation):
+Required settings (enforced by variable validation):
 
 - `private_endpoints_enabled = true`
 - `endpoint_worker_image` — the worker image, e.g. `yomo-mcp-endpoint-worker:<tag>`
 - `tidb_cloud_service_owner_ids` — AWS account IDs that own the TiDB Cloud VPC
   endpoint services in this region; the worker rejects any other owner
-- `meta_db_endpoint_service_name` — already required for the meta DB; the worker
-  reaches the same DB so it also needs `endpoint_worker_secrets` with the same
-  DB credentials as the MCP server
+- `meta_db_endpoint_service_name` — already required for the meta DB
+- `endpoint_worker_db_username` + `endpoint_worker_secrets` — the worker's own
+  least-privilege meta DB user (`<PREFIX>.mcp_endpoint_worker`, grants in
+  `docs/ddl/yomo_mcp_meta.sql`) and its password. Never the MCP server's user:
+  the worker refuses to start as `MCP_DB_USERNAME`.
+
+Also set `MCP_ADMIN_PRIVATE_ENDPOINTS_ENABLED = "true"` in the `mcp-admin`
+service's `environment`; without it the admin page hides **Private endpoints**
+and its API answers "disabled". Terraform does not set it for you.
 
 Coordination flows only through the meta DB, so the design ports to EKS without
 code changes: all IDs (VPC, subnets, SG) come from configuration, and no
@@ -164,6 +178,79 @@ ECS-only API is used in the worker code.
 
 When disabled (the default) the module is not created at all
 (`count = 0`), so existing regions are unaffected.
+
+## Runtime hardening
+
+Every container (`tidb-mcp`, `mcp-admin`, the endpoint worker, cloudflared) runs
+with:
+
+| Setting | Effect |
+|---|---|
+| `readonlyRootFilesystem = true` | Nothing can be written outside `/tmp`. ECS Exec also stops working: its agent must write to the root filesystem. |
+| `user = "10001:10001"` (cloudflared: image user 65532) | No root inside the container. |
+| `linuxParameters.capabilities.drop = ["ALL"]` | No Linux capabilities (no ptrace, no raw sockets, no chown). |
+| `ulimits core = 0` | A crash never writes a core file that could hold unlocked keys. |
+| `/tmp` scratch volume | Per-task, discarded with the task; the images own it through `VOLUME ["/tmp"]`. |
+| `enable_execute_command = false` | No ECS Exec on any service. |
+| task role `deny-ecs-exec` | Explicit `Deny ssmmessages:*`, so enabling Exec needs an IAM change too (alerted, below). |
+
+Turn it off per module with `hardened_runtime = false` only to run an old image
+while you rebuild. cloudflared also gets a deployment circuit breaker with
+rollback, so a connector that cannot start reverts instead of leaving the
+tunnel empty.
+
+Verified locally by running the three images with `--read-only --cap-drop ALL
+--user 10001:10001 --ulimit core=0`: they start, serve (`/healthz`, the admin
+SPA and API, 401 on `/mcp` without a token), the worker's heartbeat health check
+passes, and only `/tmp` is writable.
+
+## Security alerts
+
+`modules/mcp-security-alerts` (one per environment) publishes to the SNS topic
+`mcp-<short>-security-alerts` when one of these CloudTrail management events
+happens:
+
+| Rule | Events |
+|---|---|
+| `mcp-<short>-sec-ecs-cluster` | `ExecuteCommand`, `UpdateService`, `CreateService`, `DeleteService`, `RunTask`, `StartTask`, cluster changes — on this cluster |
+| `mcp-<short>-sec-ecs-task-definitions` | `RegisterTaskDefinition` for `mcp-<short>-*` (new image or settings) |
+| `mcp-<short>-sec-secrets` | `GetSecretValue` and secret changes on `tidb-mcp/<short>/*` and `cloudflared/<short>/*` by anyone **except** the ECS execution roles |
+| `mcp-use1-sec-iam-roles` (us-east-1 only) | policy, trust or boundary changes on any `mcp-*` role, in every region (IAM events reach EventBridge only in us-east-1) |
+
+Subscribe with `security_alert_emails = ["you@example.com"]` in tfvars; each
+address must confirm the AWS e-mail. Your own `terraform apply` triggers the
+ECS rules too (new task definitions, service updates): the message names the
+principal, so expected deploys are easy to recognise.
+
+What this cannot do: stop an account administrator. Only an organization SCP
+can, and it is applied from the management account, not from this stack. A
+starting point for the organization admins:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "NoShellIntoMcpTasks",
+      "Effect": "Deny",
+      "Action": "ecs:ExecuteCommand",
+      "Resource": "*"
+    },
+    {
+      "Sid": "OnlyTheDeployRoleChangesMcp",
+      "Effect": "Deny",
+      "Action": ["ecs:UpdateService", "ecs:RegisterTaskDefinition", "iam:PutRolePolicy",
+                 "iam:AttachRolePolicy", "iam:DeleteRolePolicy", "iam:DetachRolePolicy",
+                 "iam:UpdateAssumeRolePolicy"],
+      "Resource": "*",
+      "Condition": {
+        "ArnNotLike": { "aws:PrincipalArn": "arn:aws:iam::*:role/<deploy-role>" },
+        "StringLike": { "aws:ResourceTag/Project": "mcp" }
+      }
+    }
+  ]
+}
+```
 
 ## Notes
 
@@ -198,8 +285,8 @@ When disabled (the default) the module is not created at all
 - If a new service added out-of-band still 502s, force a redeploy manually:
   `aws ecs update-service --cluster mcp-<short> --service cloudflared --force-new-deployment`.
 - **Destroying the endpoint worker does not delete the customer VPC endpoints it
-  created for users.** They carry the `mcp:owner = endpoint-worker` tag, so find
-  and delete them explicitly before/after `terraform destroy`:
-  `aws ec2 describe-vpc-endpoints --filters Name=tag:mcp:owner,Values=endpoint-worker`
+  created for users.** They carry the `managed-by = mcp-endpoint-worker` tag, so
+  find and delete them explicitly before/after `terraform destroy`:
+  `aws ec2 describe-vpc-endpoints --filters Name=tag:managed-by,Values=mcp-endpoint-worker`
   then `aws ec2 delete-vpc-endpoints --vpc-endpoint-ids <ids>`. Terraform only
   manages the worker and its SGs, not the per-user endpoints.

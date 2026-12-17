@@ -31,6 +31,23 @@ locals {
   secret_arns = distinct([
     for v in values(var.secrets) : join(":", slice(split(":", v), 0, 7))
   ])
+
+  # Runtime hardening (see var.hardened_runtime). Nobody needs a shell in these
+  # containers: the root filesystem is read-only (which also rules out ECS
+  # Exec, whose agent must write to it), the process runs unprivileged with
+  # no Linux capabilities, and a crash never writes a core file that could
+  # hold unlocked keys. /tmp is a per-task scratch volume.
+  # (A tuple index, not `cond ? {...} : {}`: the two objects differ in shape.)
+  hardening = [{}, {
+    user                   = var.run_as_user
+    readonlyRootFilesystem = true
+    mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
+    linuxParameters = {
+      capabilities       = { drop = ["ALL"] }
+      initProcessEnabled = true
+    }
+    ulimits = [{ name = "core", softLimit = 0, hardLimit = 0 }]
+  }][var.hardened_runtime ? 1 : 0]
 }
 
 # --- IAM (the ECS equivalent of IRSA: per-service roles) -------------------
@@ -94,6 +111,23 @@ resource "aws_iam_role_policy" "task" {
   policy = var.task_role_policy_json
 }
 
+# ECS Exec needs ssmmessages:* on the task role. Deny it explicitly, so turning
+# Exec on also needs an IAM change on this role (alerted on by the
+# mcp-security-alerts module), not just a flag on the service.
+resource "aws_iam_role_policy" "task_deny_exec" {
+  name = "deny-ecs-exec"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "DenyEcsExecChannel"
+      Effect   = "Deny"
+      Action   = ["ssmmessages:*"]
+      Resource = "*"
+    }]
+  })
+}
+
 # --- Network ---------------------------------------------------------------
 
 resource "aws_security_group" "this" {
@@ -142,6 +176,14 @@ resource "aws_ecs_task_definition" "this" {
     operating_system_family = "LINUX"
   }
 
+  # Per-task scratch space for /tmp (the root filesystem is read-only).
+  dynamic "volume" {
+    for_each = var.hardened_runtime ? ["tmp"] : []
+    content {
+      name = volume.value
+    }
+  }
+
   container_definitions = jsonencode([merge(
     {
       name      = var.name
@@ -180,7 +222,8 @@ resource "aws_ecs_task_definition" "this" {
         retries     = 3
         startPeriod = 30
       }
-    } : {}
+    } : {},
+    local.hardening,
   )])
 
   tags = local.tags
@@ -192,6 +235,10 @@ resource "aws_ecs_service" "this" {
   task_definition = aws_ecs_task_definition.this.arn
   launch_type     = "FARGATE"
   desired_count   = var.desired_count
+
+  # No shell into running tasks (the read-only root filesystem and the task
+  # role's explicit deny block it as well).
+  enable_execute_command = false
 
   # Stateful servers (in-memory unlock state, like tidb-mcp): stop the old task
   # before starting the new one, so two copies never run at once.

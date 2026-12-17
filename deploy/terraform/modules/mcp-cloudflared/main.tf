@@ -18,6 +18,17 @@ data "aws_region" "current" {}
 
 locals {
   tags = merge(var.tags, { "mcp:region" = var.region_short })
+
+  # Runtime hardening (see var.hardened_runtime); also rules out ECS Exec.
+  # (A tuple index, not `cond ? {...} : {}`: the two objects differ in shape.)
+  hardening = [{}, {
+    readonlyRootFilesystem = true
+    linuxParameters = {
+      capabilities       = { drop = ["ALL"] }
+      initProcessEnabled = true
+    }
+    ulimits = [{ name = "core", softLimit = 0, hardLimit = 0 }]
+  }][var.hardened_runtime ? 1 : 0]
 }
 
 resource "aws_ecs_task_definition" "this" {
@@ -34,7 +45,7 @@ resource "aws_ecs_task_definition" "this" {
     operating_system_family = "LINUX"
   }
 
-  container_definitions = jsonencode([{
+  container_definitions = jsonencode([merge({
     name      = "cloudflared"
     image     = var.image
     essential = true
@@ -52,7 +63,7 @@ resource "aws_ecs_task_definition" "this" {
         awslogs-stream-prefix = "cloudflared"
       }
     }
-  }])
+  }, local.hardening)])
 
   tags = local.tags
 }
@@ -66,6 +77,17 @@ resource "aws_ecs_service" "this" {
 
   deployment_minimum_healthy_percent = 50
   deployment_maximum_percent         = 200
+
+  # A connector that cannot start (bad image, bad task definition) rolls back
+  # to the previous one instead of leaving the tunnel without connectors.
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  # No shell into the connector (also blocked by the read-only root
+  # filesystem and the task role's explicit deny).
+  enable_execute_command = false
 
   network_configuration {
     subnets          = var.private_subnet_ids

@@ -146,6 +146,22 @@ resource "aws_iam_role" "cloudflared_task" {
   tags               = local.tags
 }
 
+# ECS Exec needs ssmmessages:* on the task role; deny it explicitly so turning
+# Exec on also needs an (alerted) IAM change on this role.
+resource "aws_iam_role_policy" "cloudflared_task_deny_exec" {
+  name = "deny-ecs-exec"
+  role = aws_iam_role.cloudflared_task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "DenyEcsExecChannel"
+      Effect   = "Deny"
+      Action   = ["ssmmessages:*"]
+      Resource = "*"
+    }]
+  })
+}
+
 # --- cloudflared: network --------------------------------------------------
 
 resource "aws_security_group" "cloudflared" {

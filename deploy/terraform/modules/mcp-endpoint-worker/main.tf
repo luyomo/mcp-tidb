@@ -28,6 +28,22 @@ locals {
   secret_arns = distinct([
     for v in values(var.secrets) : join(":", slice(split(":", v), 0, 7))
   ])
+
+  # Runtime hardening, as in modules/mcp-service: read-only root filesystem
+  # (also rules out ECS Exec), unprivileged user, no Linux capabilities, no
+  # core dumps. /tmp is a per-task scratch volume (the health check's
+  # heartbeat file lives there).
+  # (A tuple index, not `cond ? {...} : {}`: the two objects differ in shape.)
+  hardening = [{}, {
+    user                   = var.run_as_user
+    readonlyRootFilesystem = true
+    mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
+    linuxParameters = {
+      capabilities       = { drop = ["ALL"] }
+      initProcessEnabled = true
+    }
+    ulimits = [{ name = "core", softLimit = 0, hardLimit = 0 }]
+  }][var.hardened_runtime ? 1 : 0]
 }
 
 # --- IAM -------------------------------------------------------------------
@@ -157,6 +173,22 @@ resource "aws_iam_role_policy" "task" {
   policy = data.aws_iam_policy_document.task.json
 }
 
+# ECS Exec needs ssmmessages:* on the task role; deny it explicitly so turning
+# Exec on also needs an (alerted) IAM change on this role.
+resource "aws_iam_role_policy" "task_deny_exec" {
+  name = "deny-ecs-exec"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "DenyEcsExecChannel"
+      Effect   = "Deny"
+      Action   = ["ssmmessages:*"]
+      Resource = "*"
+    }]
+  })
+}
+
 # --- Network ---------------------------------------------------------------
 
 # Worker SG: no ingress at all (it pulls work from the DB, never receives
@@ -240,9 +272,17 @@ resource "aws_ecs_task_definition" "this" {
     operating_system_family = "LINUX"
   }
 
+  # Per-task scratch space for /tmp (the root filesystem is read-only).
+  dynamic "volume" {
+    for_each = var.hardened_runtime ? ["tmp"] : []
+    content {
+      name = volume.value
+    }
+  }
+
   # No port mappings and no Service Connect: the worker exposes nothing and
   # is reached only through the meta DB request table.
-  container_definitions = jsonencode([{
+  container_definitions = jsonencode([merge({
     name      = var.name
     image     = var.image
     essential = true
@@ -269,7 +309,7 @@ resource "aws_ecs_task_definition" "this" {
       retries     = 3
       startPeriod = 60
     }
-  }])
+  }, local.hardening)])
 
   tags = local.tags
 }
@@ -280,6 +320,10 @@ resource "aws_ecs_service" "this" {
   task_definition = aws_ecs_task_definition.this.arn
   launch_type     = "FARGATE"
   desired_count   = 1
+
+  # No shell into the worker (also blocked by the read-only root filesystem
+  # and the task role's explicit deny).
+  enable_execute_command = false
 
   # Single worker: never run two copies, so lease claims are not contended.
   deployment_minimum_healthy_percent = 0

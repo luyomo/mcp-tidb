@@ -120,6 +120,12 @@ variable "services" {
   }
 }
 
+variable "security_alert_emails" {
+  description = "E-mail addresses for the security alert topic (each must confirm the AWS subscription e-mail). Empty: the topic is created without subscribers."
+  type        = list(string)
+  default     = []
+}
+
 variable "tags" {
   type = map(string)
   default = {

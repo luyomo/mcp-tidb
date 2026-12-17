@@ -77,6 +77,9 @@ services = {
 
     environment = {
       MCP_ADMIN_REGION          = "ap-northeast-1"
+      # Shows the "Private endpoints" page; set it together with
+      # private_endpoints_enabled = true below.
+      # MCP_ADMIN_PRIVATE_ENDPOINTS_ENABLED = "true"
       MCP_ADMIN_MCP_SERVER_URL  = "http://tidb-mcp-internal:8081"
       MCP_ADMIN_HOST            = "0.0.0.0"
       MCP_ADMIN_PORT            = "8000"
@@ -135,3 +138,9 @@ services = {
 # endpoint_worker_secrets = {
 #   TIDB_PASSWORD = "arn:aws:secretsmanager:ap-northeast-1:729581434105:secret:tidb-mcp/apne1/endpoint-worker-REPLACE:TIDB_PASSWORD::"
 # }
+
+# --- Security alerts ----------------------------------------------------------
+# E-mail addresses for the SNS security alert topic (ECS Exec / service /
+# task definition changes, IAM changes on mcp-* roles, secret reads outside
+# ECS). Each address receives an AWS confirmation e-mail it must accept.
+# security_alert_emails = ["security@example.com"]

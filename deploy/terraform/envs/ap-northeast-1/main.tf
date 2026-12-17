@@ -292,6 +292,32 @@ module "cloudflared" {
   depends_on = [module.service, module.service_client]
 }
 
+# Alerts on the changes that could expose unlocked keys or secrets: ECS Exec
+# and service/task-definition changes on this cluster, IAM changes on the
+# deployment's roles, and secret reads by anyone but the ECS execution roles.
+module "security_alerts" {
+  source = "../../modules/mcp-security-alerts"
+
+  name               = "mcp-${local.region_short}"
+  ecs_cluster_name   = module.region.cluster_name
+  ecs_cluster_arn    = module.region.cluster_arn
+  task_family_prefix = "mcp-${local.region_short}-"
+
+  # IAM events reach EventBridge only in us-east-1; the us-east-1
+  # environment watches the mcp-* roles of every region.
+  watch_iam           = false
+  watched_role_prefix = "mcp-"
+
+  trusted_role_prefix = "mcp-${local.region_short}-"
+  watched_secret_prefixes = [
+    "tidb-mcp/${local.region_short}/",
+    "cloudflared/${local.region_short}/",
+  ]
+
+  alert_emails = var.security_alert_emails
+  tags         = var.tags
+}
+
 resource "aws_vpc_security_group_ingress_rule" "internal" {
   for_each = {
     for p in local.internal_pairs : "${p.client}->${p.server}" => p

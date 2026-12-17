@@ -60,6 +60,12 @@ variable "service_connect_names" {
   default     = []
 }
 
+variable "hardened_runtime" {
+  description = "Read-only root filesystem, every Linux capability dropped and core dumps disabled. The upstream cloudflared image already runs as the non-root user 65532 and writes nothing to disk in token mode."
+  type        = bool
+  default     = true
+}
+
 variable "tags" {
   type    = map(string)
   default = {}

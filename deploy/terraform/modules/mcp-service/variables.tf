@@ -96,6 +96,18 @@ variable "service_connect_names" {
   default     = []
 }
 
+variable "hardened_runtime" {
+  description = "Run the container with a read-only root filesystem, as run_as_user, with every Linux capability dropped and core dumps disabled; /tmp is the only writable path. Needs an image built with the matching Dockerfile (non-root user, VOLUME /tmp). A read-only root filesystem also makes ECS Exec impossible."
+  type        = bool
+  default     = true
+}
+
+variable "run_as_user" {
+  description = "uid:gid the container runs as when hardened_runtime is true (the images create uid 10001)"
+  type        = string
+  default     = "10001:10001"
+}
+
 variable "kms_key_arn" {
   description = "Customer-managed KMS key used by the secrets, if any"
   type        = string
