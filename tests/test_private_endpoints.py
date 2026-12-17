@@ -1301,3 +1301,57 @@ def test_admin_delete_is_compare_and_set(admin_service):
         svc.delete_private_endpoint("me", 1)
     assert meta.rows[1]["state"] == "creating"
     assert not any(e["action"] == "delete_requested" for e in meta.events)
+
+
+def test_aws_client_returns_private_dns_names_as_strings():
+    """The real API returns PrivateDnsNames as objects, not strings."""
+    ec2 = boto3.client(
+        "ec2",
+        region_name="us-east-1",
+        aws_access_key_id="x",
+        aws_secret_access_key="x",
+    )
+    stubber = Stubber(ec2)
+    name = "privatelink-1.abc.clusters.tidb-cloud.com"
+    stubber.add_response(
+        "describe_vpc_endpoint_services",
+        {
+            "ServiceDetails": [
+                {
+                    "ServiceName": "com.amazonaws.vpce.us-east-1.vpce-svc-1",
+                    "Owner": "143458967504",
+                    "AvailabilityZones": ["us-east-1a"],
+                    "PrivateDnsName": name,
+                    "PrivateDnsNames": [{"PrivateDnsName": name}],
+                }
+            ]
+        },
+    )
+    stubber.activate()
+
+    svc = AwsClient(ec2).describe_service("com.amazonaws.vpce.us-east-1.vpce-svc-1")
+
+    assert svc.private_dns_names == [name]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        '["a.example.com"]',
+        '[{"PrivateDnsName": "a.example.com"}]',
+        [{"PrivateDnsName": "a.example.com"}],
+        ["a.example.com", "a.example.com"],
+    ],
+)
+def test_store_normalizes_private_dns_names(stored):
+    """Rows written before the worker fix hold raw AWS objects."""
+    from pytidb.ext.mcp.store import MetaStore
+
+    assert MetaStore._parse_private_dns_names(None, stored) == ["a.example.com"]
+
+
+@pytest.mark.parametrize("stored", [None, "", "not json", "{}", [None, 3]])
+def test_store_private_dns_names_ignores_garbage(stored):
+    from pytidb.ext.mcp.store import MetaStore
+
+    assert MetaStore._parse_private_dns_names(None, stored) == []

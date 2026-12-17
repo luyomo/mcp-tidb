@@ -174,3 +174,24 @@ def test_environments_wire_security_alerts(env, watch_iam):
     assert re.search(rf"watch_iam\s*=\s*{watch_iam}\b", main)
     assert "alert_emails = var.security_alert_emails" in main
     assert 'variable "security_alert_emails"' in variables
+
+
+def test_worker_may_associate_vpc_for_private_dns():
+    tf = (
+        REPO_ROOT / "deploy/terraform/modules/mcp-endpoint-worker/main.tf"
+    ).read_text()
+    block = tf.split('sid       = "AssociateVpcForPrivateDns"')[1].split("statement {")[
+        0
+    ]
+    assert '"route53:AssociateVPCWithHostedZone"' in block
+    # Only this one Route 53 action: no zone or record management.
+    assert block.count("route53:") == 1
+
+
+def test_worker_ddl_grants_table_level_select_on_connections():
+    ddl = (REPO_ROOT / "docs/ddl/yomo_mcp_meta.sql").read_text()
+    assert (
+        "GRANT SELECT ON yomo_mcp_meta.connections TO '<PREFIX>.mcp_endpoint_worker'"
+        in ddl
+    )
+    assert "GRANT SELECT (id, private_endpoint_id)" not in ddl

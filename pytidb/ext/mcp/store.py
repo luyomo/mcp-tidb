@@ -1370,21 +1370,23 @@ class MetaStore:
 
     def _parse_private_dns_names(self, value: object) -> list[str]:
         """Normalize the JSON ``private_dns_names`` column to a list of strings."""
-        if value is None:
-            return []
-        if isinstance(value, list):
-            return [str(v) for v in value]
         if isinstance(value, str):
             if not value:
                 return []
             try:
-                parsed = json.loads(value)
-                if isinstance(parsed, list):
-                    return [str(v) for v in parsed]
-                return []
+                value = json.loads(value)
             except (ValueError, TypeError):
                 return []
-        return []
+        if not isinstance(value, list):
+            return []
+        names: list[str] = []
+        for item in value:
+            # Rows written before the worker fix hold the raw AWS objects
+            # ({"PrivateDnsName": "..."}); accept both shapes.
+            name = item.get("PrivateDnsName") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in names:
+                names.append(name)
+        return names
 
     def insert_private_endpoint(
         self,

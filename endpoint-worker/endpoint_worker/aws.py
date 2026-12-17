@@ -59,6 +59,23 @@ class VpcEndpointState:
     tags: dict[str, str]
 
 
+def dns_names_from_service(svc: dict) -> list[str]:
+    """Return the service's private DNS names as plain strings.
+
+    ``DescribeVpcEndpointServices`` returns ``PrivateDnsNames`` as a list of
+    ``{"PrivateDnsName": ...}`` objects (plus a singular ``PrivateDnsName``).
+    """
+    names: list[str] = []
+    for item in svc.get("PrivateDnsNames") or []:
+        name = item.get("PrivateDnsName") if isinstance(item, dict) else item
+        if isinstance(name, str) and name and name not in names:
+            names.append(name)
+    single = svc.get("PrivateDnsName")
+    if isinstance(single, str) and single and single not in names:
+        names.append(single)
+    return names
+
+
 class AwsClient:
     """Thin wrapper around boto3 EC2 for VPC endpoint operations."""
 
@@ -83,7 +100,7 @@ class AwsClient:
             service_name=svc["ServiceName"],
             owner=svc.get("Owner", ""),
             availability_zones=list(svc.get("AvailabilityZones", [])),
-            private_dns_names=list(svc.get("PrivateDnsNames", [])),
+            private_dns_names=dns_names_from_service(svc),
         )
 
     # -- endpoint lifecycle --------------------------------------------------

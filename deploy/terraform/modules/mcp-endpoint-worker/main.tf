@@ -148,6 +148,19 @@ data "aws_iam_policy_document" "task" {
     }
   }
 
+  # Enabling private DNS makes EC2 associate our VPC with the AWS-managed
+  # (hidden) private hosted zone of the endpoint service, and EC2 checks the
+  # caller's route53:AssociateVPCWithHostedZone permission for that. No
+  # condition: EC2's call does not carry route53:VPCs (a VPC-scoped condition
+  # was tried and still denied). The worker cannot create hosted zones or
+  # records, and the EC2 statements above already limit which endpoints it may
+  # touch, so this only lets it attach VPCs to existing private zones.
+  statement {
+    sid       = "AssociateVpcForPrivateDns"
+    actions   = ["route53:AssociateVPCWithHostedZone"]
+    resources = ["*"]
+  }
+
   # Enable private DNS / delete only endpoints that carry our ownership tag.
   statement {
     sid       = "ModifyDeleteOnlyOurs"

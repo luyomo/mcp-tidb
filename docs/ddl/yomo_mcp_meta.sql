@@ -265,7 +265,9 @@ ALTER TABLE connections ADD COLUMN IF NOT EXISTS private_endpoint_id BIGINT NULL
 --   GRANT INSERT ON yomo_mcp_meta.private_endpoint_events TO '<PREFIX>.mcp_endpoint_worker'@'%';
 --   GRANT SELECT ON yomo_mcp_meta.plans TO '<PREFIX>.mcp_endpoint_worker'@'%';
 --   GRANT SELECT ON yomo_mcp_meta.account_plans TO '<PREFIX>.mcp_endpoint_worker'@'%';
---   GRANT SELECT (id, private_endpoint_id) ON yomo_mcp_meta.connections TO '<PREFIX>.mcp_endpoint_worker'@'%';
+--   -- Table-level: TiDB does not enforce column-level privileges, so a column
+--   -- grant leaves the worker unable to count the connections using an endpoint.
+--   GRANT SELECT ON yomo_mcp_meta.connections TO '<PREFIX>.mcp_endpoint_worker'@'%';
 --
 -- The worker gets NO access to connection_users, api_keys, or user_keys.
 -- ------------------------------------------------------------
