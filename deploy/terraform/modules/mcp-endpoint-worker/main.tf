@@ -186,6 +186,18 @@ resource "aws_vpc_security_group_egress_rule" "meta_db" {
   description                  = "Regional meta DB over PrivateLink"
 }
 
+# The matching ingress on the meta DB endpoint SG. The services get theirs in
+# the environment (services[*].meta_db_client); without this rule the worker's
+# egress above has nothing to land on and every DB connection times out.
+resource "aws_vpc_security_group_ingress_rule" "meta_db_from_worker" {
+  security_group_id            = var.meta_db_endpoint_security_group_id
+  referenced_security_group_id = aws_security_group.worker.id
+  ip_protocol                  = "tcp"
+  from_port                    = 4000
+  to_port                      = 4000
+  description                  = "Endpoint worker access to private meta DB endpoint"
+}
+
 # Customer endpoints SG: attached to every VPC endpoint the worker creates.
 # Ingress TCP 4000 only from the MCP server SG(s).
 resource "aws_security_group" "customer_endpoints" {
