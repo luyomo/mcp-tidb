@@ -559,23 +559,59 @@ def _is_forbidden_address(
     )
 
 
-def _probe_target_error(endpoint: str, port: int) -> str | None:
+def _user_prefix(user_name: Optional[str]) -> Optional[str]:
+    """Return the TiDB Cloud Starter/Essential cluster prefix of ``user_name``.
+
+    Starter and Essential clusters share one gateway per region (public and
+    PrivateLink) and route each login by the ``<prefix>.<user>`` user name, so
+    the prefix -- not the host -- identifies the cluster.  Returns ``None``
+    when the name has no prefix.  Compared case-insensitively (conservative).
+    """
+    prefix, sep, rest = (user_name or "").strip().partition(".")
+    if not sep or not prefix or not rest:
+        return None
+    return prefix.lower()
+
+
+def _probe_target_error(
+    endpoint: str, port: int, user_name: Optional[str] = None
+) -> str | None:
     """Reject `/test-connection` targets that expose VPC internals.
 
     Returns an error message, or ``None`` when the target is acceptable.  Only
     the supported database ports are probed, and loopback / link-local /
     unspecified / reserved addresses (e.g. the EC2 metadata address
-    ``169.254.169.254``) and the meta DB host itself are refused.  A DNS name is
-    resolved first, so a name that points back at a forbidden address is refused
-    too.  Resolution is blocking, so the caller runs this in a worker thread.
+    ``169.254.169.254``) are refused.  A DNS name is resolved first, so a name
+    that points back at a forbidden address is refused too.
+
+    The meta DB is refused as well.  When it is a Starter/Essential cluster
+    (``TIDB_USERNAME`` has a ``<prefix>.`` part) its host is the region's
+    *shared* gateway, which every other Starter cluster in the region also
+    uses, so the cluster is identified by the user-name prefix:
+
+    * a user name with the meta DB's prefix is refused on any host (the public
+      gateway, the PrivateLink gateway or a raw IP all reach the same cluster);
+    * on the meta DB host itself (by name or resolved address) only a user
+      name carrying another cluster's prefix is accepted.
+
+    When the meta DB has no prefix (e.g. Dedicated), its host is its own and
+    is refused outright.  Resolution is blocking, so the caller runs this in a
+    worker thread.
     """
     if port not in TEST_CONNECTION_ALLOWED_PORTS:
         return "port is not allowed"
     meta_host = (os.getenv("TIDB_HOST") or "").strip().strip("[]").lower()
-    host = endpoint.strip().strip("[]").lower()
-    if host == meta_host:
+    meta_prefix = _user_prefix(os.getenv("TIDB_USERNAME"))
+    user_prefix = _user_prefix(user_name)
+    if meta_prefix is not None and user_prefix == meta_prefix:
         return "endpoint is not allowed"
+    # Only a login routed to another Starter cluster may share the meta host.
+    may_share_meta_host = meta_prefix is not None and user_prefix is not None
+
+    host = endpoint.strip().strip("[]").lower()
     if host == "localhost" or host.endswith(".localhost"):
+        return "endpoint is not allowed"
+    if meta_host and host == meta_host and not may_share_meta_host:
         return "endpoint is not allowed"
     try:
         address = ipaddress.ip_address(host)
@@ -588,8 +624,15 @@ def _probe_target_error(endpoint: str, port: int) -> str | None:
         addresses = resolved
     else:
         addresses = [address]
-    for addr in addresses:
-        if _is_forbidden_address(addr) or str(addr) == meta_host:
+    if any(_is_forbidden_address(addr) for addr in addresses):
+        return "endpoint is not allowed"
+    if meta_host and not may_share_meta_host:
+        meta_addresses = {meta_host}
+        try:
+            ipaddress.ip_address(meta_host)
+        except ValueError:
+            meta_addresses.update(str(a) for a in (_resolve_addresses(meta_host) or []))
+        if any(str(addr) in meta_addresses for addr in addresses):
             return "endpoint is not allowed"
     return None
 
@@ -794,7 +837,9 @@ async def test_connection_route(request: Request) -> Response:
         return JSONResponse({"error": "db_name is required"}, status_code=400)
 
     # DNS resolution inside the target check is blocking; keep it off the loop.
-    target_error = await anyio.to_thread.run_sync(_probe_target_error, endpoint, port)
+    target_error = await anyio.to_thread.run_sync(
+        _probe_target_error, endpoint, port, user_name
+    )
     if target_error:
         return JSONResponse({"error": target_error}, status_code=400)
     if _probe_rate_limited(sub or ""):

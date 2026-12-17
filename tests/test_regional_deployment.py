@@ -1577,3 +1577,128 @@ def test_cli_refuses_streamable_http_without_auth(monkeypatch):
     monkeypatch.setattr(mcp_cli, "AUTH_ENABLED", False)
     with pytest.raises(click.ClickException, match="requires authentication"):
         mcp_cli.main.main(["--transport", "streamable-http"], standalone_mode=False)
+
+
+# --- probe target: meta DB on a shared Starter gateway ----------------------
+#
+# Starter/Essential clusters share one gateway per region and are routed by the
+# ``<prefix>.<user>`` user name, so the meta DB is identified by its prefix, not
+# its host.  Other Starter clusters behind the same (PrivateLink) gateway must
+# stay reachable; the meta DB must not be, whatever host is used to reach it.
+
+_PL_GATEWAY = "gateway01-privatelink.us-east-1.prod.aws.tidbcloud.com"
+_PUBLIC_GATEWAY = "gateway01.us-east-1.prod.aws.tidbcloud.com"
+_GATEWAY_IP = "10.0.12.34"
+_META_PREFIX = "3s7bBNZgWjhCn7i"
+
+
+@pytest.fixture
+def starter_meta(monkeypatch):
+    """Meta DB is a Starter cluster reached through the PrivateLink gateway."""
+    monkeypatch.setenv("TIDB_HOST", _PL_GATEWAY)
+    monkeypatch.setenv("TIDB_USERNAME", f"{_META_PREFIX}.mcpuser")
+    # Every name resolves to the gateway's private IP (as the shared endpoint
+    # does inside the VPC); no real DNS in tests.
+    monkeypatch.setattr(
+        server, "_resolve_addresses", lambda _h: [ipaddress.ip_address(_GATEWAY_IP)]
+    )
+
+
+def test_probe_allows_other_starter_cluster_on_shared_gateway(starter_meta):
+    assert server._probe_target_error(_PL_GATEWAY, 4000, "4abcDEF123xyz.app") is None
+
+
+def test_probe_allows_other_starter_cluster_by_gateway_ip(starter_meta):
+    assert server._probe_target_error(_GATEWAY_IP, 4000, "4abcDEF123xyz.app") is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [_PL_GATEWAY, _PUBLIC_GATEWAY, _GATEWAY_IP, "db.example.com", "10.9.9.9"],
+)
+def test_probe_rejects_meta_prefix_on_any_host(starter_meta, endpoint):
+    """The meta cluster is refused through its PrivateLink name, its public
+    name, a raw IP or any other name -- the prefix alone routes to it."""
+    assert (
+        server._probe_target_error(endpoint, 4000, f"{_META_PREFIX}.someone")
+        is not None
+    )
+
+
+def test_probe_meta_prefix_match_is_case_insensitive(starter_meta):
+    assert (
+        server._probe_target_error(_PUBLIC_GATEWAY, 4000, f"{_META_PREFIX.upper()}.x")
+        is not None
+    )
+
+
+@pytest.mark.parametrize("user_name", [None, "", "root", ".root", "prefix."])
+def test_probe_rejects_unprefixed_user_on_meta_host(starter_meta, user_name):
+    assert server._probe_target_error(_PL_GATEWAY, 4000, user_name) is not None
+    assert server._probe_target_error(_GATEWAY_IP, 4000, user_name) is not None
+
+
+def test_probe_allows_unprefixed_user_on_unrelated_host(monkeypatch):
+    """A Dedicated/Premium endpoint (own hostname) needs no prefix."""
+    monkeypatch.setenv("TIDB_HOST", _PL_GATEWAY)
+    monkeypatch.setenv("TIDB_USERNAME", f"{_META_PREFIX}.mcpuser")
+    monkeypatch.setattr(
+        server,
+        "_resolve_addresses",
+        lambda h: [
+            ipaddress.ip_address(_GATEWAY_IP if h == _PL_GATEWAY else "10.0.50.5")
+        ],
+    )
+    assert (
+        server._probe_target_error(
+            "vpce-0abc-xyz.vpce-svc-0123.us-east-1.vpce.amazonaws.com", 4000, "root"
+        )
+        is None
+    )
+
+
+def test_probe_dedicated_meta_host_refused_even_with_prefix(monkeypatch):
+    """Meta DB without a prefix (Dedicated): its host is its own -- refuse it."""
+    monkeypatch.setenv("TIDB_HOST", "meta.cluster.tidbcloud.com")
+    monkeypatch.setenv("TIDB_USERNAME", "root")
+    monkeypatch.setattr(
+        server, "_resolve_addresses", lambda _h: [ipaddress.ip_address("10.0.7.7")]
+    )
+    assert (
+        server._probe_target_error("meta.cluster.tidbcloud.com", 4000, "abc.user")
+        is not None
+    )
+    assert server._probe_target_error("10.0.7.7", 4000, "abc.user") is not None
+
+
+def test_probe_still_refuses_forbidden_address_with_valid_prefix(starter_meta):
+    assert (
+        server._probe_target_error("169.254.169.254", 4000, "4abcDEF123xyz.app")
+        is not None
+    )
+    assert server._probe_target_error(_PL_GATEWAY, 22, "4abcDEF123xyz.app") is not None
+
+
+def test_test_connection_route_passes_user_name(internal_state, rsa_key, monkeypatch):
+    """The route must hand the user name to the target check."""
+    seen = {}
+
+    def fake_check(endpoint, port, user_name=None):
+        seen["user_name"] = user_name
+        return "endpoint is not allowed"
+
+    monkeypatch.setattr(server, "_probe_target_error", fake_check)
+    token = make_token(rsa_key, base_claims())
+    resp = TestClient(_internal_app()).post(
+        "/test-connection",
+        headers=_auth(token),
+        json={
+            "endpoint": _PL_GATEWAY,
+            "port": 4000,
+            "user_name": "4abcDEF123xyz.app",
+            "password": "p",
+            "db_name": "d",
+        },
+    )
+    assert resp.status_code == 400
+    assert seen["user_name"] == "4abcDEF123xyz.app"
